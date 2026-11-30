@@ -1,0 +1,14 @@
+{
+  "pi": {
+    "kind": "pi",
+    "title": "Pi",
+    "command": "pi",
+    "description": "将 Pi Coding Agent 作为 Alcove 个人工作区可选运行时接入，共享系统凭据、越界审批与个人上下文。"
+  },
+  "codex": {
+    "kind": "codex",
+    "title": "Codex",
+    "command": "codex",
+    "description": "将 OpenAI Codex 作为 Alcove 个人工作区可选运行时接入，内置 /v1/responses 协议桥接，共享系统凭据、越界审批与个人上下文。"
+  }
+}

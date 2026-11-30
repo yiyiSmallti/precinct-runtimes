@@ -1,0 +1,463 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
+	"github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go/jsonrpc"
+)
+
+const settingsID = "runtime"
+
+type pluginPrefs struct {
+	Source      string `json:"source,omitempty"`      // "managed" (default) | "local"
+	CommandPath string `json:"commandPath,omitempty"` // explicit local path or "" to auto-locate
+}
+
+func (p pluginPrefs) effectiveSource() string {
+	if p.Source == "local" {
+		return "local"
+	}
+	return "managed"
+}
+
+type app struct {
+	ctx      context.Context
+	rpc      *jsonrpc.Conn
+	hello    alcove.Hello
+	name     string
+	selfExe  string
+	provider provider
+	store    store
+	pin      release
+	platform string
+
+	mu         sync.Mutex
+	publish    sync.Mutex
+	prefs      pluginPrefs
+	registered string
+	job        *operation
+	stopping   bool
+	feedback   string
+}
+
+type operation struct {
+	action string
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
+func (a *app) bootstrap() {
+	ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
+	defer cancel()
+	var out struct {
+		Value json.RawMessage `json:"value"`
+	}
+	if err := a.rpc.Call(ctx, "settings.read", map[string]any{"ns": a.name}, &out); err == nil && len(out.Value) > 0 && string(out.Value) != "null" {
+		var p pluginPrefs
+		if json.Unmarshal(out.Value, &p) == nil {
+			a.mu.Lock()
+			a.prefs = p
+			a.mu.Unlock()
+		}
+	}
+	// Reload releases if overridden by env var.
+	if providers, err := decodeJSON[map[string]provider](providersJSON); err == nil {
+		if rels, err := loadReleases(providers); err == nil {
+			if pin, ok := rels[a.provider.Kind]; ok {
+				a.mu.Lock()
+				a.pin = pin
+				a.mu.Unlock()
+			}
+		}
+	}
+	a.syncRegistration()
+	if a.hello.Has("settings_page") {
+		a.updatePage()
+	}
+}
+
+func (a *app) resolveBinary(prefs pluginPrefs) (exePath, summary string, err error) {
+	if prefs.effectiveSource() == "local" {
+		target := strings.TrimSpace(prefs.CommandPath)
+		if target == "" {
+			found, findErr := locateLocalCommand(a.provider.Command)
+			if findErr != nil {
+				return "", "未在本机找到 " + a.provider.Command, findErr
+			}
+			target = found
+		}
+		abs, absErr := filepath.Abs(target)
+		if absErr != nil {
+			return "", "无效路径：" + absErr.Error(), absErr
+		}
+		fi, statErr := os.Stat(abs)
+		if statErr != nil {
+			return "", "无法访问本机命令：" + statErr.Error(), statErr
+		}
+		if fi.IsDir() || (runtime.GOOS != "windows" && fi.Mode().Perm()&0o111 == 0) {
+			return "", "指定路径不是可执行文件：" + abs, errors.New("command path is not an executable file")
+		}
+		return abs, "复用本机命令：" + abs, nil
+	}
+	cur, curErr := a.store.current()
+	if curErr != nil {
+		return "", "托管安装状态异常：" + curErr.Error(), curErr
+	}
+	if cur.absolute == "" {
+		return "", "尚未安装托管二进制（点击下方「安装运行时」下载，或切换为复用本机已安装命令）", nil
+	}
+	return cur.absolute, fmt.Sprintf("已安装托管版本 %s（%s）", cur.Version, cur.absolute), nil
+}
+
+func locateLocalCommand(cmd string) (string, error) {
+	if p, err := exec.LookPath(cmd); err == nil {
+		return p, nil
+	}
+	if runtime.GOOS == "windows" {
+		return "", fmt.Errorf("%s not found on PATH", cmd)
+	}
+	home, _ := os.UserHomeDir()
+	var candidates []string
+	if home != "" {
+		matches, _ := filepath.Glob(filepath.Join(home, "node-v*", "bin", cmd))
+		candidates = append(candidates, matches...)
+		candidates = append(candidates,
+			filepath.Join(home, ".local", "bin", cmd),
+			filepath.Join(home, ".npm-global", "bin", cmd),
+			filepath.Join(home, ".cargo", "bin", cmd),
+		)
+	}
+	candidates = append(candidates,
+		filepath.Join("/opt/homebrew/bin", cmd),
+		filepath.Join("/usr/local/bin", cmd),
+	)
+	for _, c := range candidates {
+		if fi, err := os.Stat(c); err == nil && !fi.IsDir() && fi.Mode().Perm()&0o111 != 0 {
+			return c, nil
+		}
+	}
+	return "", fmt.Errorf("未在 PATH 或常用目录中找到 %s", cmd)
+}
+
+func (a *app) syncRegistration() error {
+	if !a.hello.Has("runtime_provider") {
+		return nil
+	}
+	a.mu.Lock()
+	prefs := a.prefs
+	a.mu.Unlock()
+
+	exePath, _, resolveErr := a.resolveBinary(prefs)
+	ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
+	defer cancel()
+
+	if resolveErr != nil || exePath == "" {
+		a.mu.Lock()
+		wasReg := a.registered != ""
+		a.registered = ""
+		a.mu.Unlock()
+		if wasReg {
+			_ = a.rpc.Call(ctx, "runtime.unregister", map[string]string{"kind": a.provider.Kind}, nil)
+		}
+		return resolveErr
+	}
+
+	if err := os.MkdirAll(a.store.statePath(), 0o700); err != nil {
+		return err
+	}
+	reg := alcove.RuntimeRegistration{
+		Kind:    a.provider.Kind,
+		Title:   a.provider.Title,
+		Command: a.selfExe,
+		Args:    []string{"adapter"},
+		Env: map[string]string{
+			"PRECINCT_RUNTIME_BIN":      exePath,
+			"PRECINCT_RUNTIME_DATA_DIR": a.store.dataDir,
+			"PRECINCT_RUNTIME_STATE":    a.store.statePath(),
+		},
+	}
+	if err := a.rpc.Call(ctx, "runtime.register", reg, nil); err != nil {
+		a.log("warn", "runtime.register failed: "+err.Error())
+		return err
+	}
+	a.mu.Lock()
+	a.registered = exePath
+	a.mu.Unlock()
+	return nil
+}
+
+func (a *app) onUIAction(action alcove.UIAction) error {
+	if !a.hello.Has("settings_page") || action.ContributionID != settingsID {
+		return errors.New("runtime settings page unavailable")
+	}
+	if action.Action == "submit" {
+		return a.savePrefs(action.Payload)
+	}
+	switch action.Action {
+	case "install", "update", "remove":
+	default:
+		return jsonrpc.Errorf(jsonrpc.CodeInvalidParams, "unknown runtime action %q", action.Action)
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.stopping {
+		return errors.New("runtime sidecar is shutting down")
+	}
+	if a.job != nil {
+		return errors.New("runtime operation already in progress")
+	}
+	ctx, cancel := context.WithCancel(a.ctx)
+	job := &operation{action: action.Action, cancel: cancel, done: make(chan struct{})}
+	a.job = job
+	a.feedback = ""
+	go a.perform(ctx, job)
+	return nil
+}
+
+func (a *app) savePrefs(raw json.RawMessage) error {
+	var body struct {
+		Values map[string]json.RawMessage `json:"values"`
+	}
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &body)
+	}
+	a.mu.Lock()
+	next := a.prefs
+	a.mu.Unlock()
+	if v, ok := body.Values["source"]; ok {
+		var s string
+		if json.Unmarshal(v, &s) == nil && (s == "managed" || s == "local") {
+			next.Source = s
+		}
+	}
+	if v, ok := body.Values["command_path"]; ok {
+		var s string
+		if json.Unmarshal(v, &s) == nil {
+			next.CommandPath = strings.TrimSpace(s)
+		}
+	}
+	ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
+	defer cancel()
+	if err := a.rpc.Call(ctx, "settings.write", map[string]any{"ns": a.name, "value": next}, nil); err != nil {
+		return err
+	}
+	a.mu.Lock()
+	a.prefs = next
+	a.mu.Unlock()
+	regErr := a.syncRegistration()
+	a.mu.Lock()
+	if regErr != nil {
+		a.feedback = "设置已保存，但运行时未就绪：" + regErr.Error()
+	} else {
+		exe, _, _ := a.resolveBinary(next)
+		if exe != "" {
+			a.feedback = "设置已保存，运行时已注册就绪。"
+		} else {
+			a.feedback = "设置已保存（请安装托管二进制后再启动任务）。"
+		}
+	}
+	a.mu.Unlock()
+	a.updatePage()
+	return nil
+}
+
+func (a *app) perform(ctx context.Context, job *operation) {
+	defer close(job.done)
+	defer job.cancel()
+	a.updatePage()
+
+	if providers, err := decodeJSON[map[string]provider](providersJSON); err == nil {
+		if rels, err := loadReleases(providers); err == nil {
+			if pin, ok := rels[a.provider.Kind]; ok {
+				a.mu.Lock()
+				a.pin = pin
+				a.mu.Unlock()
+			}
+		}
+	}
+
+	a.mu.Lock()
+	pin := a.pin
+	a.mu.Unlock()
+
+	var result string
+	var err error
+	switch job.action {
+	case "install", "update":
+		err = a.store.install(ctx, pin, a.platform)
+		if err == nil {
+			_ = a.syncRegistration()
+			result = "安装完成，运行时已注册到个人工作区。"
+		}
+	case "remove":
+		err = a.store.remove()
+		if err == nil {
+			_ = a.syncRegistration()
+			result = "已移除托管二进制文件。"
+		}
+	}
+	if err != nil {
+		result = "操作失败：" + err.Error()
+	}
+
+	a.publish.Lock()
+	defer a.publish.Unlock()
+	a.mu.Lock()
+	a.feedback = result
+	a.job = nil
+	a.mu.Unlock()
+	if ctx.Err() == nil {
+		a.sendPage()
+	}
+}
+
+func (a *app) finishShutdown() {
+	a.mu.Lock()
+	a.stopping = true
+	job := a.job
+	a.mu.Unlock()
+	if job != nil {
+		job.cancel()
+		select {
+		case <-job.done:
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+func (a *app) updatePage() {
+	a.publish.Lock()
+	defer a.publish.Unlock()
+	a.sendPage()
+}
+
+func (a *app) sendPage() {
+	ctx, cancel := context.WithTimeout(a.ctx, time.Second)
+	defer cancel()
+	params := map[string]any{"id": settingsID, "data": a.page()}
+	if err := a.rpc.Call(ctx, "ui.update", params, nil); err != nil && a.ctx.Err() == nil {
+		a.log("warn", "could not update runtime settings page")
+	}
+}
+
+func (a *app) log(level, message string) {
+	_ = a.rpc.Notify("log", map[string]string{"level": level, "msg": message})
+}
+
+type settingsPage struct {
+	ID       string    `json:"id"`
+	Type     string    `json:"type"`
+	Title    string    `json:"title"`
+	Submit   bool      `json:"submit"`
+	Sections []section `json:"sections"`
+}
+
+type section struct {
+	Title       string  `json:"title"`
+	Description string  `json:"description,omitempty"`
+	Fields      []field `json:"fields,omitempty"`
+}
+
+type fieldOption struct {
+	Value string `json:"value"`
+	Label string `json:"label"`
+}
+
+type field struct {
+	ID          string        `json:"id"`
+	Type        string        `json:"type"`
+	Label       string        `json:"label"`
+	Help        string        `json:"help,omitempty"`
+	Placeholder string        `json:"placeholder,omitempty"`
+	Style       string        `json:"style,omitempty"`
+	Value       any           `json:"value,omitempty"`
+	Options     []fieldOption `json:"options,omitempty"`
+}
+
+func (a *app) page() settingsPage {
+	a.mu.Lock()
+	prefs, job, feedback, pin := a.prefs, a.job, a.feedback, a.pin
+	a.mu.Unlock()
+
+	_, summary, _ := a.resolveBinary(prefs)
+	srcSection := section{
+		Title:       "运行来源与隔离状态",
+		Description: summary + "\n隔离目录：" + a.store.statePath() + "\n凭据策略：仅使用 Alcove 系统凭据库中的 API Key，不使用订阅登录或外部 ~/.pi、~/.codex 配置。",
+		Fields: []field{
+			{
+				ID:    "source",
+				Type:  "select",
+				Label: "二进制来源",
+				Help:  "默认在 Alcove 数据目录内下载经 SHA-256 校验的独立版本；也可复用本机已安装的命令。",
+				Value: prefs.effectiveSource(),
+				Options: []fieldOption{
+					{Value: "managed", Label: "托管安装（推荐，SHA-256 校验）"},
+					{Value: "local", Label: "复用本机已安装的 " + a.provider.Command},
+				},
+			},
+			{
+				ID:          "command_path",
+				Type:        "text",
+				Label:       "本机命令路径（可选）",
+				Help:        "选择「复用本机已安装命令」时生效；留空则自动从 PATH 与常用安装位置查找。",
+				Placeholder: "/opt/homebrew/bin/" + a.provider.Command,
+				Value:       prefs.CommandPath,
+			},
+		},
+	}
+
+	sections := []section{srcSection}
+
+	cur, curErr := a.store.current()
+	managedDesc := "未安装托管版本（目标锁定版本：" + pin.Version + "）"
+	if curErr != nil {
+		managedDesc = "托管目录状态异常：" + curErr.Error()
+	} else if cur.absolute != "" {
+		managedDesc = fmt.Sprintf("已安装托管版本 %s（可升级/锁定版本 %s）", cur.Version, pin.Version)
+	}
+	managedSec := section{Title: "托管二进制管理", Description: managedDesc}
+	if job == nil {
+		switch {
+		case curErr != nil:
+			managedSec.Fields = []field{{ID: "remove", Type: "button", Label: "清理异常文件", Style: "danger"}}
+		case cur.absolute == "":
+			managedSec.Fields = []field{{ID: "install", Type: "button", Label: "安装运行时", Style: "primary"}}
+		default:
+			managedSec.Fields = []field{
+				{ID: "update", Type: "button", Label: "更新/重装运行时", Style: "primary"},
+				{ID: "remove", Type: "button", Label: "移除托管文件", Style: "danger"},
+			}
+		}
+	}
+	sections = append(sections, managedSec)
+
+	if job != nil {
+		feedback = map[string]string{
+			"install": "正在下载并校验运行时…",
+			"update":  "正在更新并校验运行时…",
+			"remove":  "正在移除托管文件…",
+		}[job.action]
+	}
+	if feedback != "" {
+		sections = append(sections, section{Title: "操作状态", Description: feedback})
+	}
+	return settingsPage{
+		ID:       settingsID,
+		Type:     "settings_page",
+		Title:    a.provider.Title + " 运行时",
+		Submit:   true,
+		Sections: sections,
+	}
+}
