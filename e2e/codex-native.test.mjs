@@ -69,6 +69,35 @@ await gateCase('不受支持版本 0.170.0：不登记 codex-native', 'codex-cli
 
 await gateCase('默认配置且未安装托管版本：独立登记 codex-native', 'codex-cli 0.173.0', true, true)
 
+// a previously registered codex-native is withdrawn once discovery fails
+{
+  const work = tmpdir('codex-gate-')
+  const binDir = path.join(work, 'bin')
+  fs.mkdirSync(binDir)
+  fakeCodex(binDir, 'codex-cli 0.173.0')
+  const h = hostHarness(sidecar, {
+    env: { ALCOVE_DATA_DIR: path.join(work, 'data'), PATH: binDir + path.delimiter + (process.env.PATH || '') },
+    answers: { 'settings.read': {}, 'settings.write': {} }
+  })
+  let err = null
+  try {
+    await h.hello()
+    await h.waitFor(() => h.registrations.some((r) => r.kind === 'codex-native'), 12000)
+    const submit = () => h.call('onUiAction', { contributionId: 'runtime', action: 'submit', payload: { values: {} } })
+    fakeCodex(binDir, 'codex-cli 0.170.0')
+    await submit()
+    await h.waitFor(() => h.unregistrations.some((r) => r.kind === 'codex-native'), 4000)
+    fs.rmSync(path.join(binDir, 'codex'))
+    fakeCodex(binDir, 'codex-cli 0.173.0')
+    await submit()
+    await h.waitFor(() => h.registrations.filter((r) => r.kind === 'codex-native').length === 2, 4000)
+    fs.rmSync(path.join(binDir, 'codex'))
+    await submit()
+    await h.waitFor(() => h.unregistrations.filter((r) => r.kind === 'codex-native').length === 2, 4000)
+  } catch (e) { err = e } finally { h.kill() }
+  report.step('本机 codex 降级或移除后撤销已登记的 codex-native，恢复后重新登记', err, '')
+}
+
 // absent codex on PATH: empty bin dir without the fake
 {
   const work = tmpdir('codex-gate-')

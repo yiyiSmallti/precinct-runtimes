@@ -47,6 +47,7 @@ type app struct {
 	publish    sync.Mutex
 	prefs      pluginPrefs
 	registered string
+	native     bool
 	job        *operation
 	stopping   bool
 	feedback   string
@@ -287,19 +288,19 @@ func (a *app) syncNativeRegistration() {
 	defer cancel()
 	exe, err := exec.LookPath("codex")
 	if err != nil {
-		nativeStatus.Store("本机没有找到 codex，未登记 Codex（本机）")
+		a.dropNative(ctx, "本机没有找到 codex，未登记 Codex（本机）")
 		return
 	}
 	if real, rerr := filepath.EvalSymlinks(exe); rerr == nil {
 		exe = real
 	}
 	if !filepath.IsAbs(exe) {
-		nativeStatus.Store("codex 没有解析成绝对路径，未登记 Codex（本机）")
+		a.dropNative(ctx, "codex 没有解析成绝对路径，未登记 Codex（本机）")
 		return
 	}
 	out, err := exec.CommandContext(ctx, exe, "--version").Output()
 	if err != nil {
-		nativeStatus.Store("codex --version 运行失败，未登记 Codex（本机）")
+		a.dropNative(ctx, "codex --version 运行失败，未登记 Codex（本机）")
 		return
 	}
 	v := strings.TrimSpace(strings.TrimPrefix(string(out), "codex-cli"))
@@ -308,7 +309,7 @@ func (a *app) syncNativeRegistration() {
 		v = fields[len(fields)-1]
 	}
 	if !strings.HasPrefix(v, "0.172.") && !strings.HasPrefix(v, "0.173.") {
-		nativeStatus.Store("本机 codex 版本 " + v + " 不在受支持的 0.172.x/0.173.x，未登记 Codex（本机）")
+		a.dropNative(ctx, "本机 codex 版本 "+v+" 不在受支持的 0.172.x/0.173.x，未登记 Codex（本机）")
 		return
 	}
 	reg := alcove.RuntimeRegistration{
@@ -326,7 +327,23 @@ func (a *app) syncNativeRegistration() {
 		a.log("warn", "runtime.register codex-native failed: "+err.Error())
 		return
 	}
+	a.mu.Lock()
+	a.native = true
+	a.mu.Unlock()
 	nativeStatus.Store("")
+}
+
+// dropNative records why codex-native is unavailable and withdraws a
+// registration left over from an earlier successful discovery.
+func (a *app) dropNative(ctx context.Context, status string) {
+	nativeStatus.Store(status)
+	a.mu.Lock()
+	was := a.native
+	a.native = false
+	a.mu.Unlock()
+	if was {
+		_ = a.rpc.Call(ctx, "runtime.unregister", map[string]string{"kind": "codex-native"}, nil)
+	}
 }
 
 func (a *app) onUIAction(action alcove.UIAction) error {
