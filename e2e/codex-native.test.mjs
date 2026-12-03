@@ -185,7 +185,7 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     await h.hello()
     const nat = await h.waitFor(() => h.registrations.find((r) => r.kind === 'codex-native'), 12000)
     detail = path.basename(nat.env.PRECINCT_RUNTIME_BIN)
-    if (fs.realpathSync(nat.env.PRECINCT_RUNTIME_BIN) !== fs.realpathSync(shim)) {
+    if (fs.realpathSync.native(nat.env.PRECINCT_RUNTIME_BIN) !== fs.realpathSync.native(shim)) {
       throw new Error(`PRECINCT_RUNTIME_BIN ${nat.env.PRECINCT_RUNTIME_BIN}`)
     }
   } catch (e) { err = e } finally { h.kill() }

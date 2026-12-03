@@ -73,7 +73,7 @@ function setup (shimSource) {
   const work = tmpdir('pi-shim-')
   const shim = writeNpmShim(path.join(work, 'npm'), 'pi', '@earendil-works/pi-coding-agent', fakePi)
   if (shimSource !== undefined) fs.writeFileSync(shim, shimSource)
-  const state = path.join(work, 'pi "state" & dir')
+  const state = path.join(work, process.platform === 'win32' ? 'pi state & dir' : 'pi "state" & dir')
   const drv = driveAdapter({ PRECINCT_RUNTIME_BIN: shim, PRECINCT_RUNTIME_STATE: state, TEST_MARKER: path.join(work, 'argv.json') })
   return { work, state, drv }
 }
