@@ -8,15 +8,21 @@ import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { createPiAiRegistry, customHeaders, readCustomFileKey } from '../common/piai.js'
 
-function textOf (content) {
-  if (typeof content === 'string') return content
-  if (!Array.isArray(content)) return ''
-  return content.map((p) => {
-    if (!p) return ''
-    if (typeof p === 'string') return p
-    if (p.type === 'text' && typeof p.text === 'string') return p.text
-    return ''
-  }).filter(Boolean).join('\n')
+// partsOf keeps text and base64 image blocks in pi-ai's content shape.
+function partsOf (content) {
+  if (typeof content === 'string') return content ? [{ type: 'text', text: content }] : []
+  if (!Array.isArray(content)) return []
+  const parts = []
+  for (const p of content) {
+    if (typeof p === 'string') {
+      if (p) parts.push({ type: 'text', text: p })
+    } else if (p?.type === 'text' && typeof p.text === 'string') {
+      if (p.text) parts.push({ type: 'text', text: p.text })
+    } else if (p?.type === 'image' && p.source?.type === 'base64' && typeof p.source.data === 'string') {
+      parts.push({ type: 'image', data: p.source.data, mimeType: p.source.media_type || 'image/png' })
+    }
+  }
+  return parts
 }
 
 // convertInput maps an Anthropic Messages request into pi-ai's shape.
@@ -65,20 +71,20 @@ function convertInput (payload, providerId, modelId) {
       const textBlocks = blocks.filter((b) => b?.type !== 'tool_result')
       if (textBlocks.length > 0) {
         flushAssistant()
-        const text = textOf(textBlocks)
-        if (text) {
-          messages.push({ role: 'user', content: [{ type: 'text', text }], timestamp: Date.now() })
+        const content = partsOf(textBlocks)
+        if (content.length > 0) {
+          messages.push({ role: 'user', content, timestamp: Date.now() })
         }
       }
       for (const tr of toolResults) {
         flushAssistant()
         const callId = tr.tool_use_id || ''
-        const outText = textOf(tr.content)
+        const content = partsOf(tr.content)
         messages.push({
           role: 'toolResult',
           toolCallId: callId,
           toolName: callNames.get(callId) || 'tool',
-          content: [{ type: 'text', text: outText }],
+          content: content.length > 0 ? content : [{ type: 'text', text: '' }],
           isError: Boolean(tr.is_error),
           timestamp: Date.now()
         })

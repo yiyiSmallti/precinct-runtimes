@@ -16,11 +16,15 @@ const work = tmpdir('piai-e2e-')
 
 // --- fake OpenAI server: records auth + headers, answers a minimal SSE ---
 const seen = []
-const server = http.createServer((req, res) => {
+const server = http.createServer(async (req, res) => {
   if (!req.url.endsWith('/chat/completions')) {
     res.writeHead(404); res.end(); return
   }
+  let body = ''
+  req.on('data', (d) => { body += d })
+  await new Promise((resolve) => req.on('end', resolve))
   seen.push({
+    body,
     authorization: req.headers.authorization || '',
     'x-gatehouse-source': req.headers['x-gatehouse-source'] || ''
   })
@@ -100,6 +104,38 @@ try {
   if (third?.authorization !== 'Bearer tok-fallback') throw new Error('static credential did not reach upstream')
 } catch (e) { err = e }
 report.step('文件缺失回落 ALCOVE_CUSTOM_API_KEY', err)
+
+// Claude Code managed mode: image blocks in user messages and tool results
+// must survive the Anthropic Messages → pi-ai conversion.
+err = null
+try {
+  const { startMessagesProxy } = await import(path.join(repoRoot, 'adapter', 'claude-code', 'messages-proxy.js'))
+  const proxy = await startMessagesProxy({ getRoute: () => ({ providerId: 'custom', modelId: 'auto' }) })
+  try {
+    const image = (data) => ({ type: 'image', source: { type: 'base64', media_type: 'image/png', data } })
+    const res = await fetch(proxy.baseUrl + '/v1/messages', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${proxy.token}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        model: 'auto',
+        max_tokens: 16,
+        messages: [
+          { role: 'user', content: [{ type: 'text', text: 'look' }, image('VVNFUg==')] },
+          { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_1', name: 'Read', input: { file_path: 'a.png' } }] },
+          { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: [image('VE9PTA==')] }] }
+        ]
+      })
+    })
+    await res.text()
+    if (res.status !== 200) throw new Error(`proxy status ${res.status}`)
+    const urls = JSON.parse(seen.at(-1).body).messages.flatMap((m) => Array.isArray(m.content) ? m.content : [])
+      .filter((p) => p.type === 'image_url').map((p) => p.image_url.url)
+    for (const data of ['VVNFUg==', 'VE9PTA==']) {
+      if (!urls.includes(`data:image/png;base64,${data}`)) throw new Error(`image ${data} missing upstream: ${urls}`)
+    }
+  } finally { proxy.close() }
+} catch (e) { err = e }
+report.step('Claude 转换器：用户消息与工具结果里的图片转成 pi-ai 图片内容送达上游', err)
 
 server.close()
 report.write(`node ${process.version} · ${process.platform}/${process.arch} · ${new Date().toISOString()}`)
