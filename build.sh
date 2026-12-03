@@ -12,13 +12,13 @@ dest=$(cd -- "$1" && pwd)
 cd "$root"
 shift
 
-providers=(pi codex)
+providers=(pi codex claude-code)
 if [[ $# -gt 0 ]]; then
   providers=("$@")
 fi
 for provider in "${providers[@]}"; do
   case "$provider" in
-    pi|codex) ;;
+    pi|codex|claude-code) ;;
     *) echo "Unknown runtime provider: $provider" >&2; exit 2 ;;
   esac
   rm -rf -- "$dest/$provider" "$dest/precinct-$provider-"*.tgz

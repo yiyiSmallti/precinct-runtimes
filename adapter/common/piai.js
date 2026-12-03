@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
@@ -74,6 +74,44 @@ function defaultModelSpec (provider, id, api, baseUrl, contextWindow = 262144, c
   }
 }
 
+// The gateway rotates the referenced JSON string in its YAML credentials file.
+export function readCustomFileKey () {
+  const file = process.env.ALCOVE_CUSTOM_API_KEY_FILE
+  const ref = process.env.ALCOVE_CUSTOM_API_KEY_REF || 'PRECINCT_GATEWAY_TOKEN'
+  if (!file) return undefined
+  try {
+    for (const line of readFileSync(file, 'utf8').split('\n')) {
+      const m = line.match(/^\s*([A-Za-z0-9_]+):\s*("(?:[^"\\]|\\.)*")\s*$/)
+      if (m && m[1] === ref) {
+        try { return JSON.parse(m[2]) } catch { return undefined }
+      }
+    }
+  } catch {}
+  return undefined
+}
+
+function keyFileAuth () {
+  return {
+    name: 'Custom API key',
+    login: async () => { throw new Error('custom route keys come from the environment') },
+    resolve: async ({ ctx }) => {
+      const fromFile = readCustomFileKey()
+      if (fromFile) return { auth: { apiKey: fromFile }, source: process.env.ALCOVE_CUSTOM_API_KEY_FILE }
+      const value = await ctx.env('ALCOVE_CUSTOM_API_KEY')
+      if (value) return { auth: { apiKey: value }, source: 'ALCOVE_CUSTOM_API_KEY' }
+      return undefined
+    }
+  }
+}
+
+export function customHeaders () {
+  try {
+    const h = JSON.parse(process.env.ALCOVE_CUSTOM_HEADERS || '{}')
+    if (h && typeof h === 'object' && !Array.isArray(h)) return h
+  } catch {}
+  return undefined
+}
+
 export async function createPiAiRegistry () {
   const dist = locatePiAiDist()
   const imp = (rel) => import(pathToFileURL(path.join(dist, rel)).href)
@@ -134,8 +172,8 @@ export async function createPiAiRegistry () {
       id: 'custom',
       name: 'Custom',
       baseUrl,
-      auth: { apiKey: piai.envApiKeyAuth('Custom API key', ['ALCOVE_CUSTOM_API_KEY']) },
-      models: [defaultModelSpec('custom', process.env.ALCOVE_CUSTOM_MODEL, customApi, baseUrl, 262144, compat)],
+      auth: { apiKey: keyFileAuth() },
+      models: [{ ...defaultModelSpec('custom', process.env.ALCOVE_CUSTOM_MODEL, customApi, baseUrl, 262144, compat), headers: customHeaders() }],
       api: impl
     }))
   }

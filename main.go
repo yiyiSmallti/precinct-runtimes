@@ -29,6 +29,10 @@ type provider struct {
 	Title       string `json:"title"`
 	Command     string `json:"command"`
 	Description string `json:"description"`
+	// ManagedDownload is false when the runtime cannot be downloaded by
+	// Alcove (claude-code: npm-only distribution) — the local command is
+	// required and the settings page says so.
+	ManagedDownload *bool `json:"managedDownload,omitempty"`
 }
 
 func main() {

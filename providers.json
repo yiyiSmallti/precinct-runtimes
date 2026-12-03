@@ -10,5 +10,12 @@
     "title": "Codex",
     "command": "codex",
     "description": "将 OpenAI Codex 作为 Alcove 个人工作区可选运行时接入，内置 /v1/responses 协议桥接，共享系统凭据、越界审批与个人上下文。"
+  },
+  "claude-code": {
+    "kind": "claude-code",
+    "title": "Claude Code",
+    "command": "claude",
+    "description": "将 Claude Code 作为 Alcove 可选运行时接入：本机 claude 命令，权限经 MCP 映射进 Alcove 收件箱，共享系统凭据与个人上下文。",
+    "managedDownload": false
   }
 }

@@ -1,0 +1,20 @@
+# claude-code
+
+node v24.22.3 · linux/x64 · 2026-12-03T18:51:12.249Z
+
+| 步骤 | 结果 | 说明 |
+| --- | --- | --- |
+| 允许：桥 allowed-once → MCP 收到 allow，工具结果进事件流 | PASS | {"behavior":"allow","updatedInput":{"command":"echo hello-from-fake"}} |
+| 拒绝：桥 rejected → MCP 收到 deny | PASS | {"behavior":"deny","message":"rejected in Alcove"} |
+| 桥不可达：MCP 立刻 deny（绝不回落 allow） | PASS | {"behavior":"deny","message":"rejected in Alcove"} |
+| 只读：--disallowedTools 四个全在，权限请求不过桥直接 deny | PASS | {"behavior":"deny","message":"工作区处于只读期间，这项操作被禁用"} |
+| 续聊映射：适配器重启后 session/resume 让 claude 带 --resume 原会话 id | PASS |  |
+| 托管 vs 本机：SOUL/模型/CLAUDE_CONFIG_DIR 只在托管；mcp-config 都在状态目录 | PASS |  |
+| 转换器：只绑 loopback，无 bearer/错 bearer 一律拒绝 | PASS |  |
+| 并发审批按来源会话绑定；取消仅撤回对应审批 | PASS |  |
+| 旧进程迟到的 result 和 close 不结束替换进程的回合 | PASS |  |
+| 连续两轮使用当前 assistant 用量，多内容块只记一次 | PASS |  |
+| 自定义 Anthropic 请求保留消息与请求头，凭据轮换和回落均在同一进程生效 | PASS |  |
+| Windows npm 垫片 claude.cmd：解析到 cli.js 由 node 启动，参数原样传入 | FAIL | Expected values to be strictly equal:
+
+0 !== 1 |

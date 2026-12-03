@@ -194,6 +194,11 @@ export default async function alcovePiExtension (pi) {
   })
 
   pi.on('tool_call', async (event, ctx) => {
+    // ALCOVE_READ_ONLY (org read-only period): writing tools are refused.
+    if (process.env.ALCOVE_READ_ONLY === '1' &&
+        (event.toolName === 'write' || event.toolName === 'edit' || event.toolName === 'bash' || event.toolName === 'powershell')) {
+      return { block: true, reason: '\u5de5\u4f5c\u533a\u5904\u4e8e\u53ea\u8bfb\u671f\u95f4\uff0c\u8fd9\u4e2a\u5de5\u5177\u88ab\u7981\u7528' }
+    }
     const cwd = ctx.cwd || process.cwd()
     if (event.toolName === 'write' || event.toolName === 'edit') {
       const rawTarget = event.input?.path || event.input?.file_path || ''

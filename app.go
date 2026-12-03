@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	alcove "github.com/yiyiSmallti/precinct-dovetail/sdk/alcove-plugin-go"
@@ -46,6 +47,7 @@ type app struct {
 	publish    sync.Mutex
 	prefs      pluginPrefs
 	registered string
+	native     bool
 	job        *operation
 	stopping   bool
 	feedback   string
@@ -88,6 +90,11 @@ func (a *app) bootstrap() {
 }
 
 func (a *app) resolveBinary(prefs pluginPrefs) (exePath, summary string, err error) {
+	if a.provider.ManagedDownload != nil && !*a.provider.ManagedDownload {
+		// No managed download for this runtime: the local command is the
+		// only source, and its version must be supported.
+		return a.resolveLocalChecked(prefs)
+	}
 	if prefs.effectiveSource() == "local" {
 		target := strings.TrimSpace(prefs.CommandPath)
 		if target == "" {
@@ -118,6 +125,52 @@ func (a *app) resolveBinary(prefs pluginPrefs) (exePath, summary string, err err
 		return "", "尚未安装托管二进制（点击下方「安装运行时」下载，或切换为复用本机已安装命令）", nil
 	}
 	return cur.absolute, fmt.Sprintf("已安装托管版本 %s（%s）", cur.Version, cur.absolute), nil
+}
+
+// resolveLocalChecked resolves the local command and checks its version
+// against the supported range (claude-code: 2.1.x).
+func (a *app) resolveLocalChecked(prefs pluginPrefs) (exePath, summary string, err error) {
+	target := strings.TrimSpace(prefs.CommandPath)
+	if target == "" {
+		found, findErr := locateLocalCommand(a.provider.Command)
+		if findErr != nil {
+			return "", "未在本机找到 " + a.provider.Command, findErr
+		}
+		target = found
+	}
+	abs, absErr := filepath.Abs(target)
+	if absErr != nil {
+		return "", "无效路径：" + absErr.Error(), absErr
+	}
+	if fi, statErr := os.Stat(abs); statErr != nil || fi.IsDir() {
+		return "", "无法访问本机命令：" + abs, errors.New("command path is not usable")
+	}
+	if providerID == "claude-code" {
+		if verr := checkClaudeVersion(abs); verr != nil {
+			return "", verr.Error(), verr
+		}
+	}
+	return abs, "本机命令：" + abs, nil
+}
+
+// checkClaudeVersion gates claude on 2.1.x (ADR 0008 block 4: only that
+// line's stream-json and permission-prompt-tool contract is verified).
+func checkClaudeVersion(exe string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, exe, "--version").Output()
+	if err != nil {
+		return fmt.Errorf("claude --version 运行失败：%v", err)
+	}
+	v := strings.TrimSpace(string(out))
+	fields := strings.Fields(v)
+	if len(fields) > 0 {
+		v = fields[0]
+	}
+	if !strings.HasPrefix(v, "2.1.") {
+		return fmt.Errorf("本机 claude 版本 %s 不在受支持的 2.1.x", v)
+	}
+	return nil
 }
 
 func locateLocalCommand(cmd string) (string, error) {
@@ -154,6 +207,9 @@ func (a *app) syncRegistration() error {
 	if !a.hello.Has("runtime_provider") {
 		return nil
 	}
+	if providerID == "codex" {
+		defer a.syncNativeRegistration()
+	}
 	a.mu.Lock()
 	prefs := a.prefs
 	a.mu.Unlock()
@@ -177,10 +233,11 @@ func (a *app) syncRegistration() error {
 		return err
 	}
 	reg := alcove.RuntimeRegistration{
-		Kind:    a.provider.Kind,
-		Title:   a.provider.Title,
-		Command: a.selfExe,
-		Args:    []string{"adapter"},
+		Kind:     a.provider.Kind,
+		Title:    a.provider.Title,
+		Command:  a.selfExe,
+		Args:     []string{"adapter"},
+		ReadOnly: true,
 		Env: map[string]string{
 			"PRECINCT_RUNTIME_BIN":      exePath,
 			"PRECINCT_RUNTIME_DATA_DIR": a.store.dataDir,
@@ -194,7 +251,99 @@ func (a *app) syncRegistration() error {
 	a.mu.Lock()
 	a.registered = exePath
 	a.mu.Unlock()
+	if providerID == "claude-code" {
+		ctx2, cancel2 := context.WithTimeout(a.ctx, 5*time.Second)
+		defer cancel2()
+		if err := a.rpc.Call(ctx2, "runtime.register", claudeNativeRegistration(a.selfExe, exePath), nil); err != nil {
+			a.log("warn", "runtime.register claude-code-native failed: "+err.Error())
+		}
+	}
 	return nil
+}
+
+// claudeNativeEnv marks the native registration of claude-code.
+func claudeNativeRegistration(selfExe, exePath string) alcove.RuntimeRegistration {
+	return alcove.RuntimeRegistration{
+		Kind:     "claude-code-native",
+		Title:    "Claude Code（本机）",
+		Command:  selfExe,
+		Args:     []string{"adapter", "--native"},
+		Mode:     "native",
+		ReadOnly: true,
+		Env: map[string]string{
+			"PRECINCT_RUNTIME_BIN": exePath,
+		},
+	}
+}
+
+// nativeStatus is why codex-native is or is not registered, for the
+// settings page.
+var nativeStatus atomic.Value // string
+
+// syncNativeRegistration registers codex-native (mode native) when the
+// machine's own codex is usable: resolves to an absolute path and reports
+// a supported version (0.172.x or 0.173.x).
+func (a *app) syncNativeRegistration() {
+	ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
+	defer cancel()
+	exe, err := exec.LookPath("codex")
+	if err != nil {
+		a.dropNative(ctx, "本机没有找到 codex，未登记 Codex（本机）")
+		return
+	}
+	if real, rerr := filepath.EvalSymlinks(exe); rerr == nil {
+		exe = real
+	}
+	if !filepath.IsAbs(exe) {
+		a.dropNative(ctx, "codex 没有解析成绝对路径，未登记 Codex（本机）")
+		return
+	}
+	out, err := exec.CommandContext(ctx, exe, "--version").Output()
+	if err != nil {
+		a.dropNative(ctx, "codex --version 运行失败，未登记 Codex（本机）")
+		return
+	}
+	v := strings.TrimSpace(strings.TrimPrefix(string(out), "codex-cli"))
+	fields := strings.Fields(v)
+	if len(fields) > 0 {
+		v = fields[len(fields)-1]
+	}
+	if !strings.HasPrefix(v, "0.172.") && !strings.HasPrefix(v, "0.173.") {
+		a.dropNative(ctx, "本机 codex 版本 "+v+" 不在受支持的 0.172.x/0.173.x，未登记 Codex（本机）")
+		return
+	}
+	reg := alcove.RuntimeRegistration{
+		Kind:     "codex-native",
+		Title:    "Codex（本机）",
+		Command:  a.selfExe,
+		Args:     []string{"adapter", "--native"},
+		Mode:     "native",
+		ReadOnly: true,
+		Env: map[string]string{
+			"PRECINCT_RUNTIME_BIN": exe,
+		},
+	}
+	if err := a.rpc.Call(ctx, "runtime.register", reg, nil); err != nil {
+		a.log("warn", "runtime.register codex-native failed: "+err.Error())
+		return
+	}
+	a.mu.Lock()
+	a.native = true
+	a.mu.Unlock()
+	nativeStatus.Store("")
+}
+
+// dropNative records why codex-native is unavailable and withdraws a
+// registration left over from an earlier successful discovery.
+func (a *app) dropNative(ctx context.Context, status string) {
+	nativeStatus.Store(status)
+	a.mu.Lock()
+	was := a.native
+	a.native = false
+	a.mu.Unlock()
+	if was {
+		_ = a.rpc.Call(ctx, "runtime.unregister", map[string]string{"kind": "codex-native"}, nil)
+	}
 }
 
 func (a *app) onUIAction(action alcove.UIAction) error {
@@ -441,7 +590,23 @@ func (a *app) page() settingsPage {
 			}
 		}
 	}
-	sections = append(sections, managedSec)
+	if providerID == "claude-code" {
+		sections = append(sections, section{
+			Title:       "本机 claude 命令",
+			Description: "这一块不提供托管下载：claude 只经 npm 分发。请在 PATH 安装 2.1.x 的 claude（受支持的版本线），或用下面的本机命令路径指定。Claude Code（托管）以隔离的 CLAUDE_CONFIG_DIR 与 Alcove 凭据运行；Claude Code（本机）以你自己的登录运行。",
+		})
+	} else {
+		sections = append(sections, managedSec)
+	}
+
+	if providerID == "codex" {
+		note, _ := nativeStatus.Load().(string)
+		desc := "本机 codex 可用且版本受支持（0.172.x/0.173.x）：已登记 Codex（本机），它以你自己的登录与配置运行，Alcove 不注入凭据、SOUL 或个人上下文。"
+		if note != "" {
+			desc = note
+		}
+		sections = append(sections, section{Title: "本机模式（codex-native）", Description: desc})
+	}
 
 	if job != nil {
 		feedback = map[string]string{

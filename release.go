@@ -59,11 +59,21 @@ func loadReleases(providers map[string]provider) (map[string]release, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read embedded releases: %w", err)
 	}
-	if len(releases) != len(providers) {
-		return nil, errors.New("releases must describe every runtime provider")
+	want := 0
+	for _, p := range providers {
+		if p.ManagedDownload == nil || *p.ManagedDownload {
+			want++
+		}
+	}
+	if len(releases) != want {
+		return nil, errors.New("releases must describe every downloadable runtime provider")
 	}
 	platforms := []string{"darwin-arm64", "darwin-amd64", "windows-amd64"}
-	for id := range providers {
+	for id, p := range providers {
+		if p.ManagedDownload != nil && !*p.ManagedDownload {
+			// No managed download (claude-code): nothing to pin.
+			continue
+		}
 		r, ok := releases[id]
 		if !ok || !versionPattern.MatchString(r.Version) || len(r.Assets) != len(platforms) {
 			return nil, fmt.Errorf("invalid version or platform list for %s", id)

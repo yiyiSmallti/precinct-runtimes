@@ -17,6 +17,10 @@ import { BROWSER_TOOL_DEFS, connectOriel } from '../common/oriel.js'
 import { createSdkServer } from '../common/sdk-server.js'
 import { startResponsesProxy } from './responses-proxy.js'
 
+// --native (codex-native): the user's own codex, login and config; Alcove
+// writes nothing into ~/.codex and injects no SOUL, context or model.
+const NATIVE = process.argv.includes('--native')
+const READ_ONLY = process.env.ALCOVE_READ_ONLY === '1'
 const codexBin = process.env.PRECINCT_RUNTIME_BIN
 const stateRoot = process.env.PRECINCT_RUNTIME_STATE || path.join(os.tmpdir(), 'alcove-codex-state')
 
@@ -136,8 +140,22 @@ async function prepareCodexConfig () {
     'wire_api = "responses"',
     ''
   ]
+  // Alcove runs a worktree task in a linked git worktree whose object, ref
+  // and per-worktree metadata live in the shared .git directory; committing
+  // there is inside the task's scope, so those paths join the writable
+  // roots (ALCOVE_WORKTREE_GIT_WRITABLE, os-path-list separated).
+  const wtGit = String(process.env.ALCOVE_WORKTREE_GIT_WRITABLE || '')
+    .split(path.delimiter)
+    .filter(Boolean)
+  if (wtGit.length > 0) {
+    lines.push('[sandbox_workspace_write]', `writable_roots = [${wtGit.map(tomlStr).join(', ')}]`, '')
+  }
   writeFileSync(path.join(stateRoot, 'config.toml'), lines.join('\n'), { mode: 0o600 })
   return { providerName, extraEnv, envKey }
+}
+
+function threadSandbox () {
+  return READ_ONLY ? 'read-only' : 'workspace-write'
 }
 
 function buildDynamicTools () {
@@ -172,18 +190,39 @@ function buildDeveloperInstructions () {
   })
 }
 
+async function prepareCodexConfigNativeAware () {
+  if (NATIVE) return { providerName: undefined, extraEnv: {}, envKey: '' }
+  return prepareCodexConfig()
+}
+
 async function ensureAppServer () {
   if (appInitPromise) return appInitPromise
   appInitPromise = (async () => {
-    const { providerName, extraEnv, envKey } = await prepareCodexConfig()
+    const { providerName, extraEnv, envKey } = await prepareCodexConfigNativeAware()
     const childEnv = { ...process.env }
-    for (const k of Object.keys(childEnv)) {
-      if (k !== envKey && (k.endsWith('_API_KEY') || k.startsWith('ALCOVE_CUSTOM_'))) {
-        delete childEnv[k]
+    if (!NATIVE) {
+      for (const k of Object.keys(childEnv)) {
+        if (k !== envKey && (k.endsWith('_API_KEY') || k.startsWith('ALCOVE_CUSTOM_'))) {
+          delete childEnv[k]
+        }
       }
     }
-    Object.assign(childEnv, extraEnv, { CODEX_HOME: stateRoot })
-    const proc = spawn(codexBin, ['app-server', '--listen', 'stdio://'], {
+    Object.assign(childEnv, extraEnv)
+    const serverArgs = ['app-server', '--listen', 'stdio://']
+    if (NATIVE) {
+      // Native never writes config.toml or CODEX_HOME: the worktree's
+      // shared git metadata joins the writable roots as command-line
+      // overrides instead (ALCOVE_WORKTREE_GIT_WRITABLE).
+      const wtGit = String(process.env.ALCOVE_WORKTREE_GIT_WRITABLE || '')
+        .split(path.delimiter)
+        .filter(Boolean)
+      for (const root of wtGit) {
+        serverArgs.push('-c', `sandbox_workspace_write.writable_roots+=[${JSON.stringify(root)}]`)
+      }
+    } else {
+      childEnv.CODEX_HOME = stateRoot
+    }
+    const proc = spawn(codexBin, serverArgs, {
       cwd: defaultCwd,
       stdio: ['pipe', 'pipe', 'pipe'],
       env: childEnv
@@ -620,16 +659,15 @@ function setStatus (s, status) {
 
 async function ensureSessionThread (s) {
   const { providerName } = await ensureAppServer()
-  const devInstructions = buildDeveloperInstructions()
+  const devInstructions = NATIVE ? undefined : buildDeveloperInstructions()
   if (s.threadId && s.threadLoaded) return s.threadId
   if (s.threadId) {
     try {
       const res = await callCodex('thread/resume', {
         threadId: s.threadId,
         cwd: s.cwd,
-        model: defaultModel,
-        modelProvider: providerName,
-        sandbox: 'workspace-write',
+        ...(NATIVE ? {} : { model: defaultModel, modelProvider: providerName }),
+        sandbox: threadSandbox(),
         approvalPolicy: 'on-request',
         approvalsReviewer: 'user',
         developerInstructions: devInstructions
@@ -646,9 +684,8 @@ async function ensureSessionThread (s) {
   }
   const res = await callCodex('thread/start', {
     cwd: s.cwd,
-    model: defaultModel,
-    modelProvider: providerName,
-    sandbox: 'workspace-write',
+    ...(NATIVE ? {} : { model: defaultModel, modelProvider: providerName }),
+    sandbox: threadSandbox(),
     approvalPolicy: 'on-request',
     approvalsReviewer: 'user',
     developerInstructions: devInstructions,
@@ -691,7 +728,7 @@ async function drainQueue (s) {
       const startRes = await callCodex('turn/start', {
         threadId,
         cwd: s.cwd,
-        model: defaultModel,
+        ...(NATIVE ? {} : { model: defaultModel }),
         ...(defaultEffort ? { effort: defaultEffort } : {}),
         input: [{ type: 'text', text: item.text, text_elements: [] }]
       })
