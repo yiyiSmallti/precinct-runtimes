@@ -9,6 +9,7 @@
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { Report, repoRoot, tmpdir } from './harness.mjs'
 
 const report = new Report('piai custom 路由：密钥文件按请求重读与自定义头', 'piai.md')
@@ -65,7 +66,7 @@ process.env.ALCOVE_CUSTOM_API_KEY_FILE = credFile
 process.env.ALCOVE_CUSTOM_API_KEY_REF = 'PRECINCT_GATEWAY_TOKEN'
 process.env.ALCOVE_CUSTOM_HEADERS = '{"X-Gatehouse-Source":"alcove"}'
 
-const { createPiAiRegistry } = await import(path.join(repoRoot, 'adapter', 'common', 'piai.js'))
+const { createPiAiRegistry } = await import(pathToFileURL(path.join(repoRoot, 'adapter', 'common', 'piai.js')).href)
 const { registry, resolveModel } = await createPiAiRegistry()
 const model = resolveModel('custom', 'auto')
 
@@ -109,7 +110,7 @@ report.step('文件缺失回落 ALCOVE_CUSTOM_API_KEY', err)
 // must survive the Anthropic Messages → pi-ai conversion.
 err = null
 try {
-  const { startMessagesProxy } = await import(path.join(repoRoot, 'adapter', 'claude-code', 'messages-proxy.js'))
+  const { startMessagesProxy } = await import(pathToFileURL(path.join(repoRoot, 'adapter', 'claude-code', 'messages-proxy.js')).href)
   const proxy = await startMessagesProxy({ getRoute: () => ({ providerId: 'custom', modelId: 'auto' }) })
   try {
     const image = (data) => ({ type: 'image', source: { type: 'base64', media_type: 'image/png', data } })
