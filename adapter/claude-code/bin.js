@@ -1,0 +1,644 @@
+#!/usr/bin/env node
+// @precinct/claude-code adapter: drives `claude -p` with stream-json input
+// and output, mapping its events onto the Alcove runtime protocol and its
+// permission prompts onto alcove-bridge approval.ask through the shipped
+// `alcove` MCP stdio server (alcove-mcp.js).
+//
+// --native (claude-code-native): the user's own login, home and config —
+// no CLAUDE_CONFIG_DIR, no ANTHROPIC_*, no SOUL/personal context, no model
+// flag. Only the permission plumbing applies, and ALCOVE_READ_ONLY still
+// denies.
+import { spawn } from 'node:child_process'
+import { randomBytes, randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import net from 'node:net'
+import { fileURLToPath } from 'node:url'
+import os from 'node:os'
+import path from 'node:path'
+import { connectBridge } from '../common/bridge.js'
+import {
+  buildAlcoveInstructions,
+  collectManagedCliSkills,
+  createPersonalProfileReader,
+  discoverPersonalSkills,
+  loadSoulOnce
+} from '../common/context.js'
+import { connectOriel } from '../common/oriel.js'
+import { createSdkServer } from '../common/sdk-server.js'
+import { startMessagesProxy } from './messages-proxy.js'
+
+const NATIVE = process.argv.includes('--native')
+const READ_ONLY = process.env.ALCOVE_READ_ONLY === '1'
+const claudeBin = process.env.PRECINCT_RUNTIME_BIN
+const stateRoot = process.env.PRECINCT_RUNTIME_STATE || path.join(os.tmpdir(), 'alcove-claude-state')
+const dataDir = process.env.PRECINCT_RUNTIME_DATA_DIR || stateRoot
+
+if (!claudeBin || !existsSync(claudeBin)) {
+  process.stderr.write(`@precinct/claude-code: PRECINCT_RUNTIME_BIN missing or not found (${claudeBin})\n`)
+  process.exit(1)
+}
+
+mkdirSync(stateRoot, { recursive: true, mode: 0o700 })
+const sessionMapPath = path.join(stateRoot, 'session-map.json')
+
+function loadSessionMap () {
+  try {
+    return JSON.parse(readFileSync(sessionMapPath, 'utf8'))
+  } catch {
+    return {}
+  }
+}
+
+function saveSessionMap (map) {
+  const tmp = `${sessionMapPath}.tmp`
+  writeFileSync(tmp, JSON.stringify(map, null, 2) + '\n', { mode: 0o600 })
+  renameSync(tmp, sessionMapPath)
+}
+
+const soul = loadSoulOnce()
+const readPersonalProfile = createPersonalProfileReader()
+const sessionMap = loadSessionMap() // alcoveSessionId -> claudeSessionId
+const sessions = new Map()
+
+let defaultCwd = process.cwd()
+let defaultProvider = 'anthropic'
+let defaultModel = ''
+let defaultEffort = ''
+let proxy = null
+
+// ---------------------------------------------------------------------------
+// Permission backchannel: the adapter hosts a unix/loopback socket; the
+// alcove MCP script (spawned by claude via --mcp-config) connects with the
+// one-time token. Deny is the default everywhere.
+// ---------------------------------------------------------------------------
+const permToken = randomBytes(24).toString('hex')
+const pendingPermSockets = new Set()
+
+function alcoveToolName (toolName) {
+  switch (toolName) {
+    case 'Bash': return 'bash'
+    case 'Edit': return 'edit'
+    case 'Write': return 'write'
+    case 'NotebookEdit': return 'edit'
+    default: return String(toolName || 'tool').toLowerCase()
+  }
+}
+
+function describePermission (toolName, input) {
+  const t = alcoveToolName(toolName)
+  if (t === 'bash') {
+    const cmd = String(input?.command || '').slice(0, 220)
+    return {
+      reason: `Run command: ${cmd}`,
+      displayReason: { zh: `允许执行命令？\n${cmd}`, en: `Allow command execution?\n${cmd}` }
+    }
+  }
+  const file = String(input?.file_path || input?.notebook_path || '')
+  return {
+    reason: `${toolName} ${file}`.trim(),
+    displayReason: { zh: `允许 ${toolName}？\n${file}`, en: `Allow ${toolName}?\n${file}` }
+  }
+}
+
+// sessionForPermSocket: the MCP script is per-adapter, not per-session, so
+// the permission request carries no session id of its own. Claude writes
+// tool_use_id; the adapter attributes the request to the session whose
+// process is currently running a turn (there is one claude process per
+// session, and the socket payload includes the tool_use_id the session's
+// transcript emitted).
+function findSessionForPermission () {
+  for (const s of sessions.values()) {
+    if (s.running) return s
+  }
+  return null
+}
+
+async function startPermissionServer () {
+  const server = net.createServer((socket) => {
+    pendingPermSockets.add(socket)
+    let buf = ''
+    let done = false
+    socket.setEncoding('utf8')
+    const finish = (obj) => {
+      if (done) return
+      done = true
+      try { socket.write(JSON.stringify(obj) + '\n') } catch {}
+      try { socket.end() } catch {}
+    }
+    socket.on('data', async (chunk) => {
+      if (done) return
+      buf += chunk
+      const idx = buf.indexOf('\n')
+      if (idx < 0) return
+      const line = buf.slice(0, idx)
+      let msg
+      try { msg = JSON.parse(line) } catch {
+        finish({ id: 0, decision: { behavior: 'deny', message: 'bad permission request' } })
+        return
+      }
+      if (msg.token !== permToken) {
+        finish({ id: msg.id ?? 0, decision: { behavior: 'deny', message: 'bad token' } })
+        return
+      }
+      const input = msg.input && typeof msg.input === 'object' ? msg.input : {}
+      if (READ_ONLY) {
+        finish({ id: msg.id ?? 0, decision: { behavior: 'deny', message: '工作区处于只读期间，这项操作被禁用' } })
+        return
+      }
+      const s = findSessionForPermission()
+      const { reason, displayReason } = describePermission(msg.tool_name, input)
+      let outcome
+      try {
+        outcome = await bridge.askApproval({
+          sessionId: s?.id || '',
+          toolName: alcoveToolName(msg.tool_name),
+          callId: String(msg.tool_use_id || ''),
+          reason,
+          displayReason
+        }, s?.approvalAbort?.signal)
+      } catch {
+        outcome = 'rejected'
+      }
+      if (outcome === 'allowed-once') {
+        finish({ id: msg.id ?? 0, decision: { behavior: 'allow', updatedInput: input } })
+      } else {
+        finish({ id: msg.id ?? 0, decision: { behavior: 'deny', message: outcome === 'cancelled' ? 'cancelled in Alcove' : 'rejected in Alcove' } })
+      }
+    })
+    const drop = () => pendingPermSockets.delete(socket)
+    socket.on('close', drop)
+    socket.on('error', drop)
+  })
+
+  // unix socket paths cap at ~104 bytes on macOS: a deep state dir (long
+  // data-dir or user name) overflows, so fall back to loopback TCP there —
+  // the one-time token authenticates either way.
+  const sockPath = path.join(stateRoot, `perm-${process.pid}.sock`)
+  if (os.platform() === 'win32' || sockPath.length >= 100) {
+    await new Promise((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(0, '127.0.0.1', resolve)
+    })
+    return { endpoint: `127.0.0.1:${server.address().port}`, server }
+  }
+  try { await import('node:fs').then((fs) => fs.rmSync(sockPath, { force: true })) } catch {}
+  await new Promise((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(sockPath, resolve)
+  })
+  return { endpoint: sockPath, server }
+}
+
+const bridge = await connectBridge({
+  onCancelSession: async (sessionId) => {
+    const s = sessions.get(sessionId)
+    if (!s || !s.running) return false
+    s.queue.length = 0
+    s.aborted = true
+    s.approvalAbort?.abort()
+    // claude has no documented stream-json cancel input; killing the
+    // process ends the turn, and the session resumes by id later.
+    try { s.proc?.kill('SIGTERM') } catch {}
+    return true
+  }
+})
+const oriel = await connectOriel()
+void oriel
+
+const permServer = await startPermissionServer()
+
+// The generated --mcp-config lives in the adapter's own state dir — never
+// in ~/.claude — in both modes.
+const mcpConfigPath = path.join(stateRoot, 'alcove-mcp.json')
+writeFileSync(mcpConfigPath, JSON.stringify({
+  mcpServers: {
+    alcove: {
+      command: process.execPath,
+      args: [path.join(path.dirname(fileURLToPath(import.meta.url)), 'alcove-mcp.js'), permServer.endpoint, permToken]
+    }
+  }
+}, null, 2) + '\n', { mode: 0o600 })
+
+function buildDeveloperInstructions () {
+  return buildAlcoveInstructions({
+    soul,
+    personalProfile: readPersonalProfile(),
+    cliSkills: collectManagedCliSkills(),
+    personalSkills: discoverPersonalSkills(),
+    hasOriel: Boolean(oriel)
+  })
+}
+
+function usesDirectAnthropic () {
+  if (defaultProvider === 'anthropic') return true
+  if (defaultProvider === 'custom' && process.env.ALCOVE_CUSTOM_API === 'anthropic-messages') {
+    // A custom anthropic-messages route can be used directly: claude
+    // speaks exactly that protocol.
+    return true
+  }
+  return false
+}
+
+async function prepareManagedEnv () {
+  const env = { ...process.env }
+  for (const k of Object.keys(env)) {
+    if (k !== 'ANTHROPIC_API_KEY' && (k.endsWith('_API_KEY') || k.startsWith('ALCOVE_CUSTOM_'))) {
+      delete env[k]
+    }
+  }
+  env.CLAUDE_CONFIG_DIR = path.join(dataDir, 'runtimes', 'claude-code')
+  mkdirSync(env.CLAUDE_CONFIG_DIR, { recursive: true, mode: 0o700 })
+
+  if (defaultProvider === 'anthropic') {
+    // The host injects the Anthropic credential as ANTHROPIC_API_KEY.
+    if (!env.ANTHROPIC_API_KEY) {
+      process.stderr.write('@precinct/claude-code: anthropic route without ANTHROPIC_API_KEY\n')
+    }
+    return env
+  }
+  if (defaultProvider === 'custom' && process.env.ALCOVE_CUSTOM_API === 'anthropic-messages') {
+    env.ANTHROPIC_BASE_URL = String(process.env.ALCOVE_CUSTOM_BASE_URL || '').replace(/\/+$/, '')
+    env.ANTHROPIC_API_KEY = process.env.ALCOVE_CUSTOM_API_KEY || ''
+    return env
+  }
+  // Any other route (org custom openai-completions included): loopback
+  // /v1/messages converter over pi-ai, random port plus bearer.
+  if (!proxy) {
+    proxy = await startMessagesProxy({
+      getRoute: () => ({
+        providerId: defaultProvider,
+        modelId: defaultModel,
+        reasoningEffort: defaultEffort
+      })
+    })
+  }
+  env.ANTHROPIC_BASE_URL = proxy.baseUrl
+  env.ANTHROPIC_API_KEY = proxy.token
+  delete env.ANTHROPIC_AUTH_TOKEN
+  return env
+}
+
+function sessionArgs (s) {
+  const args = [
+    '-p',
+    '--input-format', 'stream-json',
+    '--output-format', 'stream-json',
+    '--verbose',
+    '--permission-prompt-tool', 'mcp__alcove__approve',
+    '--mcp-config', mcpConfigPath
+  ]
+  if (!NATIVE) {
+    args.push('--strict-mcp-config', '--setting-sources', '')
+    if (defaultModel) args.push('--model', defaultModel)
+    const instructions = buildDeveloperInstructions()
+    if (instructions && instructions.trim()) {
+      args.push('--append-system-prompt', instructions)
+    }
+  }
+  if (READ_ONLY) {
+    args.push('--disallowedTools', 'Edit', 'Write', 'NotebookEdit', 'Bash')
+  }
+  if (s.claudeSessionId) {
+    args.push('--resume', s.claudeSessionId)
+  }
+  return args
+}
+
+async function spawnClaude (s) {
+  let env
+  if (NATIVE) {
+    // Native: the user's own login and home — nothing managed, nothing
+    // stripped, no ANTHROPIC/CLAUDE_CONFIG_DIR from us.
+    env = { ...process.env }
+    delete env.CLAUDE_CONFIG_DIR
+  } else {
+    env = await prepareManagedEnv()
+  }
+  const proc = spawn(claudeBin, sessionArgs(s), {
+    cwd: s.cwd,
+    stdio: ['pipe', 'pipe', 'pipe'],
+    env
+  })
+  s.proc = proc
+  proc.stderr.setEncoding('utf8')
+  proc.stderr.on('data', (d) => {
+    process.stderr.write(`[claude:${s.id.slice(0, 12)}] ${d}`)
+  })
+  let buf = ''
+  proc.stdout.setEncoding('utf8')
+  proc.stdout.on('data', (chunk) => {
+    buf += chunk
+    let idx
+    while ((idx = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, idx).replace(/\r$/, '')
+      buf = buf.slice(idx + 1)
+      if (!line) continue
+      let msg
+      try { msg = JSON.parse(line) } catch { continue }
+      handleStreamEvent(s, msg)
+    }
+  })
+  proc.on('close', (code) => {
+    const wasRunning = s.running
+    s.proc = null
+    if (wasRunning) {
+      const reason = s.aborted
+        ? { kind: 'aborted', by: 'user' }
+        : code === 0 || s.sawResult
+          ? { kind: 'completed' }
+          : { kind: 'error', message: `claude exited (${code})` }
+      if (!s.sawResult) {
+        emitDurable(s, 'turn/end', { reason })
+      }
+      finishTurn(s)
+    }
+  })
+  return proc
+}
+
+function finishTurn (s) {
+  const finish = s.turnFinish
+  s.turnFinish = null
+  finish?.()
+}
+
+function getOrCreateSession (sid) {
+  let s = sessions.get(sid)
+  if (!s) {
+    s = {
+      id: sid,
+      cwd: defaultCwd,
+      claudeSessionId: sessionMap[sid] || null,
+      seq: 0,
+      turn: 0,
+      step: 0,
+      chunkSeq: 0,
+      titled: Boolean(sessionMap[sid]),
+      running: false,
+      aborted: false,
+      sawResult: false,
+      turnError: null,
+      lastUsage: undefined,
+      approvalAbort: null,
+      turnFinish: null,
+      proc: null,
+      queue: [],
+      waiters: []
+    }
+    sessions.set(sid, s)
+  }
+  return s
+}
+
+function emitDurable (s, type, data) {
+  const seq = ++s.seq
+  sdk.notify('session.event', {
+    sessionId: s.id,
+    event: { type, seq, time: new Date().toISOString(), data }
+  })
+}
+
+function setStatus (s, status) {
+  s.running = status === 'running'
+  sdk.emitStatus(s.id, status)
+  if (!s.running && s.queue.length === 0) {
+    const ws = s.waiters.splice(0)
+    for (const w of ws) w()
+  }
+}
+
+function usageFrom (usage) {
+  if (!usage) return undefined
+  return {
+    inputTokens: Math.max(0, (usage.input_tokens || 0)),
+    outputTokens: usage.output_tokens || 0,
+    cacheReadTokens: usage.cache_read_input_tokens || 0,
+    cacheWriteTokens: usage.cache_creation_input_tokens || 0
+  }
+}
+
+function handleStreamEvent (s, msg) {
+  switch (msg.type) {
+    case 'system': {
+      if (msg.subtype === 'init' && msg.session_id) {
+        if (s.claudeSessionId !== msg.session_id) {
+          s.claudeSessionId = msg.session_id
+          sessionMap[s.id] = msg.session_id
+          saveSessionMap(sessionMap)
+        }
+      }
+      break
+    }
+    case 'assistant': {
+      const content = msg.message?.content
+      if (!Array.isArray(content)) break
+      for (const block of content) {
+        if (!block) continue
+        if (block.type === 'text' && typeof block.text === 'string') {
+          s.step++
+          s.chunkSeq = 0
+          emitDurable(s, 'assistant/message', {
+            turn: s.turn,
+            step: s.step,
+            message: { role: 'assistant', content: [{ type: 'text', text: block.text }] },
+            usage: s.lastUsage
+          })
+        } else if (block.type === 'thinking' && typeof block.thinking === 'string') {
+          s.step++
+          s.chunkSeq = 0
+          emitDurable(s, 'assistant/message', {
+            turn: s.turn,
+            step: s.step,
+            message: { role: 'assistant', content: [{ type: 'reasoning', text: block.thinking }] },
+            usage: s.lastUsage
+          })
+        } else if (block.type === 'tool_use') {
+          s.step++
+          s.chunkSeq = 0
+          const name = alcoveToolName(block.name)
+          const callId = String(block.id || randomUUID())
+          const args = JSON.stringify(block.input && typeof block.input === 'object' ? block.input : {})
+          emitDurable(s, 'assistant/message', {
+            turn: s.turn,
+            step: s.step,
+            message: { role: 'assistant', content: [{ type: 'tool-call', id: callId, name, arguments: args }] },
+            usage: s.lastUsage
+          })
+          emitDurable(s, 'tool/call', { callId, name, arguments: args })
+        }
+      }
+      break
+    }
+    case 'user': {
+      const content = msg.message?.content
+      if (!Array.isArray(content)) break
+      for (const block of content) {
+        if (!block || block.type !== 'tool_result') continue
+        const callId = String(block.tool_use_id || '')
+        const meta = Array.isArray(msg.tool_result_meta)
+          ? msg.tool_result_meta.find((m) => m?.id === block.tool_use_id)
+          : undefined
+        void meta
+        let text = ''
+        if (typeof block.content === 'string') text = block.content
+        else if (Array.isArray(block.content)) {
+          text = block.content.map((p) => (typeof p === 'string' ? p : p?.text || '')).filter(Boolean).join('\n')
+        }
+        if (!text && msg.tool_use_result) {
+          const r = msg.tool_use_result
+          text = r.stdout ?? r.content ?? ''
+        }
+        emitDurable(s, 'tool/result', {
+          message: {
+            role: 'tool',
+            toolCallId: callId,
+            toolName: '',
+            isError: Boolean(block.is_error),
+            content: [{ type: 'text', text: String(text) }]
+          }
+        })
+      }
+      break
+    }
+    case 'result': {
+      s.sawResult = true
+      s.lastUsage = usageFrom(msg.usage)
+      if (msg.subtype === 'success' || msg.stop_reason || !msg.is_error) {
+        emitDurable(s, 'turn/end', { reason: { kind: 'completed' } })
+      } else {
+        emitDurable(s, 'turn/end', { reason: { kind: 'error', message: String(msg.result || msg.subtype || 'claude turn failed') } })
+      }
+      finishTurn(s)
+      break
+    }
+    default:
+      break
+  }
+}
+
+async function drainQueue (s) {
+  if (s.running) return
+  while (s.queue.length > 0) {
+    const item = s.queue.shift()
+    setStatus(s, 'running')
+    s.turn++
+    s.step = 0
+    s.chunkSeq = 0
+    s.aborted = false
+    s.sawResult = false
+    s.turnError = null
+    s.approvalAbort = new AbortController()
+    try {
+      emitDurable(s, 'user/message', {
+        id: item.messageId,
+        role: 'user',
+        content: [{ type: 'text', text: item.text }],
+        source: { kind: 'user' }
+      })
+      if (!s.titled && item.text.trim()) {
+        s.titled = true
+        emitDurable(s, 'session/title', { title: item.text.trim().split('\n')[0].slice(0, 60) })
+      }
+      if (!s.proc) {
+        await spawnClaude(s)
+      }
+      const donePromise = new Promise((resolve) => { s.turnFinish = resolve })
+      s.proc.stdin.write(JSON.stringify({
+        type: 'user',
+        message: { role: 'user', content: item.text }
+      }) + '\n')
+      await donePromise
+    } catch (err) {
+      emitDurable(s, 'turn/end', { reason: { kind: 'error', message: String(err?.message ?? err) } })
+    } finally {
+      s.approvalAbort = null
+      s.turnFinish = null
+      if (s.queue.length === 0) {
+        setStatus(s, 'idle')
+      } else {
+        s.running = false
+      }
+    }
+  }
+}
+
+async function cleanupAll () {
+  for (const s of sessions.values()) {
+    try { s.proc?.kill('SIGTERM') } catch {}
+  }
+  for (const sock of pendingPermSockets) {
+    try { sock.destroy() } catch {}
+  }
+  try { permServer.server.close() } catch {}
+  try { proxy?.close() } catch {}
+}
+
+const sdk = createSdkServer({
+  async onRequest (method, params) {
+    switch (method) {
+      case 'initialize': {
+        if (typeof params.cwd === 'string' && params.cwd) defaultCwd = params.cwd
+        if (!NATIVE) {
+          if (typeof params.provider === 'string' && params.provider) defaultProvider = params.provider
+          if (typeof params.model === 'string' && params.model) defaultModel = params.model
+          defaultEffort = typeof params.reasoningEffort === 'string' ? params.reasoningEffort : ''
+        }
+        return {
+          serverInfo: { name: '@precinct/claude-code', version: '0.1.0' },
+          capabilities: {}
+        }
+      }
+      case 'session/resume': {
+        const sid = String(params.sessionId || '')
+        if (!sid || !sessionMap[sid]) {
+          throw Object.assign(new Error(`session not found: ${sid}`), { code: -32004 })
+        }
+        getOrCreateSession(sid)
+        return { sessionId: sid }
+      }
+      case 'session/working-directory/set': {
+        const sid = String(params.sessionId || '')
+        const s = getOrCreateSession(sid)
+        s.cwd = String(params.path || defaultCwd)
+        // claude's cwd is fixed at spawn; drop the process so the next
+        // prompt respawns in the new directory (resume keeps the context).
+        if (s.proc && !s.running) {
+          try { s.proc.kill('SIGTERM') } catch {}
+          s.proc = null
+        }
+        return { cwd: s.cwd }
+      }
+      case 'session/prompt': {
+        const sid = String(params.sessionId || '')
+        if (!sid) throw new Error('sessionId required')
+        const s = getOrCreateSession(sid)
+        const text = (params.contentBlocks || [])
+          .filter((b) => b?.type === 'text' && typeof b.text === 'string')
+          .map((b) => b.text)
+          .join('\n')
+        const messageId = randomUUID()
+        s.queue.push({ messageId, text })
+        drainQueue(s)
+        return { messageId }
+      }
+      case 'session/wait': {
+        const sid = String(params.sessionId || '')
+        const s = sessions.get(sid)
+        if (s && (s.running || s.queue.length > 0)) {
+          await new Promise((resolve) => s.waiters.push(resolve))
+        }
+        return {}
+      }
+      case 'shutdown': {
+        await cleanupAll()
+        return {}
+      }
+      default:
+        throw Object.assign(new Error(`unsupported method: ${method}`), { code: -32601 })
+    }
+  },
+  async onShutdown () {
+    await cleanupAll()
+  }
+})
+void sdk
