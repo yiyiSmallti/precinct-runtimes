@@ -26,6 +26,7 @@ import {
 } from '../common/context.js'
 import { connectOriel } from '../common/oriel.js'
 import { createSdkServer } from '../common/sdk-server.js'
+import { resolveLaunch } from '../common/shim.js'
 import { startMessagesProxy } from './messages-proxy.js'
 
 const NATIVE = process.argv.includes('--native')
@@ -37,17 +38,6 @@ const dataDir = process.env.PRECINCT_RUNTIME_DATA_DIR || stateRoot
 if (!claudeBin || !existsSync(claudeBin)) {
   process.stderr.write(`@precinct/claude-code: PRECINCT_RUNTIME_BIN missing or not found (${claudeBin})\n`)
   process.exit(1)
-}
-
-// Node cannot spawn .cmd/.bat shims directly, and cmd.exe would mangle the
-// multi-line prompt arguments: run the npm shim's target script with node.
-function resolveLaunch (bin) {
-  if (!/\.(cmd|bat)$/i.test(bin)) return { command: bin, args: [] }
-  const dir = path.dirname(bin)
-  const m = readFileSync(bin, 'utf8').match(/"([^"]+\.[cm]?js)"\s+%\*/i)
-  if (!m) throw new Error(`cannot resolve the script behind ${bin}`)
-  const script = m[1].replace(/%~?dp0%?\\?/gi, dir + path.sep).replace(/[\\/]/g, path.sep)
-  return { command: process.execPath, args: [path.resolve(dir, script)] }
 }
 
 mkdirSync(stateRoot, { recursive: true, mode: 0o700 })

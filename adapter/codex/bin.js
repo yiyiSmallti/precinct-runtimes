@@ -15,6 +15,7 @@ import {
 } from '../common/context.js'
 import { BROWSER_TOOL_DEFS, connectOriel } from '../common/oriel.js'
 import { createSdkServer } from '../common/sdk-server.js'
+import { resolveLaunch } from '../common/shim.js'
 import { startResponsesProxy } from './responses-proxy.js'
 
 // --native (codex-native): the user's own codex, login and config; Alcove
@@ -222,7 +223,8 @@ async function ensureAppServer () {
     } else {
       childEnv.CODEX_HOME = stateRoot
     }
-    const proc = spawn(codexBin, serverArgs, {
+    const launch = resolveLaunch(codexBin)
+    const proc = spawn(launch.command, [...launch.args, ...serverArgs], {
       cwd: defaultCwd,
       stdio: ['pipe', 'pipe', 'pipe'],
       env: childEnv
