@@ -2,15 +2,16 @@
 // The `alcove` MCP server Claude Code calls for permission decisions
 // (--permission-prompt-tool mcp__alcove__approve). It is a stdio JSON-RPC
 // server that forwards every decision to the adapter over a loopback/unix
-// socket authenticated by a one-time token. It NEVER falls back to allow:
+// socket authenticated by a process-scoped token. It NEVER falls back to allow:
 // any failure — socket down, adapter gone, timeout, bad shape — is a deny.
 //
-// argv: <socket endpoint> <token>
+// argv: <socket endpoint>; the MCP config supplies the capability via env.
 //   posix: unix socket path; windows: 127.0.0.1:port
 import net from 'node:net'
 
 const endpoint = process.argv[2] || ''
-const token = process.argv[3] || ''
+const token = process.env.ALCOVE_PERMISSION_TOKEN || ''
+delete process.env.ALCOVE_PERMISSION_TOKEN
 const TIMEOUT_MS = 120000
 
 function send (obj) {

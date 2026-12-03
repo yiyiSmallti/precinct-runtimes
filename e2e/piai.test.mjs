@@ -78,28 +78,28 @@ try {
   await oneRequest()
   const first = seen.at(-1)
   if (!first) throw new Error('server saw no request')
-  if (first.authorization !== 'Bearer tok-one') throw new Error(`auth ${first.authorization}, want Bearer tok-one (file wins over env)`)
+  if (first.authorization !== 'Bearer tok-one') throw new Error('file credential did not take precedence')
   if (first['x-gatehouse-source'] !== 'alcove') throw new Error(`gatehouse header ${first['x-gatehouse-source']}`)
 } catch (e) { err = e }
-report.step('密钥文件优先于静态环境变量，gatehouse 头到达', err, seen.at(-1)?.authorization || '')
+report.step('密钥文件优先于静态环境变量，gatehouse 头到达', err)
 
 err = null
 try {
   fs.writeFileSync(credFile, 'refs:\n  PRECINCT_GATEWAY_TOKEN: "tok-two"\n', { mode: 0o600 })
   await oneRequest()
   const second = seen.at(-1)
-  if (second?.authorization !== 'Bearer tok-two') throw new Error(`auth ${second?.authorization}, want Bearer tok-two after renewal`)
+  if (second?.authorization !== 'Bearer tok-two') throw new Error('rotated credential did not reach upstream')
 } catch (e) { err = e }
-report.step('令牌在文件里换新后按请求重读', err, seen.at(-1)?.authorization || '')
+report.step('令牌在文件里换新后按请求重读', err)
 
 err = null
 try {
   fs.rmSync(credFile)
   await oneRequest()
   const third = seen.at(-1)
-  if (third?.authorization !== 'Bearer tok-fallback') throw new Error(`auth ${third?.authorization}, want Bearer tok-fallback without file`)
+  if (third?.authorization !== 'Bearer tok-fallback') throw new Error('static credential did not reach upstream')
 } catch (e) { err = e }
-report.step('文件缺失回落 ALCOVE_CUSTOM_API_KEY', err, seen.at(-1)?.authorization || '')
+report.step('文件缺失回落 ALCOVE_CUSTOM_API_KEY', err)
 
 server.close()
 report.write(`node ${process.version} · ${process.platform}/${process.arch} · ${new Date().toISOString()}`)

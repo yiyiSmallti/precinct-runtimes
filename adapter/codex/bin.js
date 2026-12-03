@@ -200,9 +200,11 @@ async function ensureAppServer () {
   appInitPromise = (async () => {
     const { providerName, extraEnv, envKey } = await prepareCodexConfigNativeAware()
     const childEnv = { ...process.env }
-    for (const k of Object.keys(childEnv)) {
-      if (k !== envKey && (k.endsWith('_API_KEY') || k.startsWith('ALCOVE_CUSTOM_'))) {
-        delete childEnv[k]
+    if (!NATIVE) {
+      for (const k of Object.keys(childEnv)) {
+        if (k !== envKey && (k.endsWith('_API_KEY') || k.startsWith('ALCOVE_CUSTOM_'))) {
+          delete childEnv[k]
+        }
       }
     }
     Object.assign(childEnv, extraEnv)

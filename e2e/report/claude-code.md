@@ -1,6 +1,6 @@
 # claude-code
 
-node v24.22.1 · darwin/arm64 · 2026-12-03T08:47:43.709Z
+node v24.22.1 · darwin/arm64 · 2026-12-03T11:25:32.873Z
 
 | 步骤 | 结果 | 说明 |
 | --- | --- | --- |
@@ -11,3 +11,7 @@ node v24.22.1 · darwin/arm64 · 2026-12-03T08:47:43.709Z
 | 续聊映射：适配器重启后 session/resume 让 claude 带 --resume 原会话 id | PASS |  |
 | 托管 vs 本机：SOUL/模型/CLAUDE_CONFIG_DIR 只在托管；mcp-config 都在状态目录 | PASS |  |
 | 转换器：只绑 loopback，无 bearer/错 bearer 一律拒绝 | PASS |  |
+| 并发审批按来源会话绑定；取消仅撤回对应审批 | PASS |  |
+| 旧进程迟到的 result 和 close 不结束替换进程的回合 | PASS |  |
+| 连续两轮使用当前 assistant 用量，多内容块只记一次 | PASS |  |
+| 自定义 Anthropic 请求保留消息与请求头，凭据轮换和回落均在同一进程生效 | PASS |  |

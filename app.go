@@ -206,6 +206,9 @@ func (a *app) syncRegistration() error {
 	if !a.hello.Has("runtime_provider") {
 		return nil
 	}
+	if providerID == "codex" {
+		defer a.syncNativeRegistration()
+	}
 	a.mu.Lock()
 	prefs := a.prefs
 	a.mu.Unlock()
@@ -247,9 +250,6 @@ func (a *app) syncRegistration() error {
 	a.mu.Lock()
 	a.registered = exePath
 	a.mu.Unlock()
-	if providerID == "codex" {
-		a.syncNativeRegistration()
-	}
 	if providerID == "claude-code" {
 		ctx2, cancel2 := context.WithTimeout(a.ctx, 5*time.Second)
 		defer cancel2()

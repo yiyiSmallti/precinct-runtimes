@@ -9,8 +9,9 @@
 // flag. Only the permission plumbing applies, and ALCOVE_READ_ONLY still
 // denies.
 import { spawn } from 'node:child_process'
+import { once } from 'node:events'
 import { randomBytes, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import net from 'node:net'
 import { fileURLToPath } from 'node:url'
 import os from 'node:os'
@@ -64,14 +65,15 @@ let defaultCwd = process.cwd()
 let defaultProvider = 'anthropic'
 let defaultModel = ''
 let defaultEffort = ''
-let proxy = null
+let proxyPromise
 
 // ---------------------------------------------------------------------------
 // Permission backchannel: the adapter hosts a unix/loopback socket; the
 // alcove MCP script (spawned by claude via --mcp-config) connects with the
-// one-time token. Deny is the default everywhere.
+// process-scoped token. Deny is the default everywhere.
 // ---------------------------------------------------------------------------
-const permToken = randomBytes(24).toString('hex')
+// Each opaque capability identifies one Claude process, including across cwd changes.
+const permissionOwners = new Map()
 const pendingPermSockets = new Set()
 
 function alcoveToolName (toolName) {
@@ -100,19 +102,6 @@ function describePermission (toolName, input) {
   }
 }
 
-// sessionForPermSocket: the MCP script is per-adapter, not per-session, so
-// the permission request carries no session id of its own. Claude writes
-// tool_use_id; the adapter attributes the request to the session whose
-// process is currently running a turn (there is one claude process per
-// session, and the socket payload includes the tool_use_id the session's
-// transcript emitted).
-function findSessionForPermission () {
-  for (const s of sessions.values()) {
-    if (s.running) return s
-  }
-  return null
-}
-
 async function startPermissionServer () {
   const server = net.createServer((socket) => {
     pendingPermSockets.add(socket)
@@ -125,19 +114,23 @@ async function startPermissionServer () {
       try { socket.write(JSON.stringify(obj) + '\n') } catch {}
       try { socket.end() } catch {}
     }
+    let received = false
     socket.on('data', async (chunk) => {
-      if (done) return
+      if (received) return
       buf += chunk
       const idx = buf.indexOf('\n')
       if (idx < 0) return
+      received = true
       const line = buf.slice(0, idx)
       let msg
       try { msg = JSON.parse(line) } catch {
         finish({ id: 0, decision: { behavior: 'deny', message: 'bad permission request' } })
         return
       }
-      if (msg.token !== permToken) {
-        finish({ id: msg.id ?? 0, decision: { behavior: 'deny', message: 'bad token' } })
+      const owner = permissionOwners.get(msg?.token)
+      const s = owner?.session
+      if (!s?.running || s.proc !== owner.proc || !s.approvalAbort || s.approvalAbort.signal.aborted || s.sawResult) {
+        finish({ id: msg?.id ?? 0, decision: { behavior: 'deny', message: 'inactive permission channel' } })
         return
       }
       const input = msg.input && typeof msg.input === 'object' ? msg.input : {}
@@ -145,21 +138,21 @@ async function startPermissionServer () {
         finish({ id: msg.id ?? 0, decision: { behavior: 'deny', message: '工作区处于只读期间，这项操作被禁用' } })
         return
       }
-      const s = findSessionForPermission()
+      const signal = s.approvalAbort.signal
       const { reason, displayReason } = describePermission(msg.tool_name, input)
       let outcome
       try {
         outcome = await bridge.askApproval({
-          sessionId: s?.id || '',
+          sessionId: s.id,
           toolName: alcoveToolName(msg.tool_name),
           callId: String(msg.tool_use_id || ''),
           reason,
           displayReason
-        }, s?.approvalAbort?.signal)
+        }, signal)
       } catch {
         outcome = 'rejected'
       }
-      if (outcome === 'allowed-once') {
+      if (outcome === 'allowed-once' && !signal.aborted && s.proc === owner.proc && s.approvalAbort?.signal === signal && !s.sawResult) {
         finish({ id: msg.id ?? 0, decision: { behavior: 'allow', updatedInput: input } })
       } else {
         finish({ id: msg.id ?? 0, decision: { behavior: 'deny', message: outcome === 'cancelled' ? 'cancelled in Alcove' : 'rejected in Alcove' } })
@@ -172,7 +165,7 @@ async function startPermissionServer () {
 
   // unix socket paths cap at ~104 bytes on macOS: a deep state dir (long
   // data-dir or user name) overflows, so fall back to loopback TCP there —
-  // the one-time token authenticates either way.
+  // the process-scoped token authenticates either way.
   const sockPath = path.join(stateRoot, `perm-${process.pid}.sock`)
   if (os.platform() === 'win32' || sockPath.length >= 100) {
     await new Promise((resolve, reject) => {
@@ -207,17 +200,19 @@ void oriel
 
 const permServer = await startPermissionServer()
 
-// The generated --mcp-config lives in the adapter's own state dir — never
-// in ~/.claude — in both modes.
-const mcpConfigPath = path.join(stateRoot, 'alcove-mcp.json')
-writeFileSync(mcpConfigPath, JSON.stringify({
-  mcpServers: {
-    alcove: {
-      command: process.execPath,
-      args: [path.join(path.dirname(fileURLToPath(import.meta.url)), 'alcove-mcp.js'), permServer.endpoint, permToken]
+function writeMcpConfig (token) {
+  const configPath = path.join(stateRoot, `alcove-mcp-${randomUUID()}.json`)
+  writeFileSync(configPath, JSON.stringify({
+    mcpServers: {
+      alcove: {
+        command: process.execPath,
+        args: [path.join(path.dirname(fileURLToPath(import.meta.url)), 'alcove-mcp.js'), permServer.endpoint],
+        env: { ALCOVE_PERMISSION_TOKEN: token }
+      }
     }
-  }
-}, null, 2) + '\n', { mode: 0o600 })
+  }), { flag: 'wx', mode: 0o600 })
+  return configPath
+}
 
 function buildDeveloperInstructions () {
   return buildAlcoveInstructions({
@@ -227,16 +222,6 @@ function buildDeveloperInstructions () {
     personalSkills: discoverPersonalSkills(),
     hasOriel: Boolean(oriel)
   })
-}
-
-function usesDirectAnthropic () {
-  if (defaultProvider === 'anthropic') return true
-  if (defaultProvider === 'custom' && process.env.ALCOVE_CUSTOM_API === 'anthropic-messages') {
-    // A custom anthropic-messages route can be used directly: claude
-    // speaks exactly that protocol.
-    return true
-  }
-  return false
 }
 
 async function prepareManagedEnv () {
@@ -256,29 +241,25 @@ async function prepareManagedEnv () {
     }
     return env
   }
-  if (defaultProvider === 'custom' && process.env.ALCOVE_CUSTOM_API === 'anthropic-messages') {
-    env.ANTHROPIC_BASE_URL = String(process.env.ALCOVE_CUSTOM_BASE_URL || '').replace(/\/+$/, '')
-    env.ANTHROPIC_API_KEY = process.env.ALCOVE_CUSTOM_API_KEY || ''
-    return env
-  }
-  // Any other route (org custom openai-completions included): loopback
-  // /v1/messages converter over pi-ai, random port plus bearer.
-  if (!proxy) {
-    proxy = await startMessagesProxy({
-      getRoute: () => ({
-        providerId: defaultProvider,
-        modelId: defaultModel,
-        reasoningEffort: defaultEffort
-      })
+  // The loopback proxy owns custom credentials and resolves them per request.
+  proxyPromise ??= startMessagesProxy({
+    getRoute: () => ({
+      providerId: defaultProvider,
+      modelId: defaultModel,
+      reasoningEffort: defaultEffort
     })
-  }
+  }).catch((err) => {
+    proxyPromise = undefined
+    throw err
+  })
+  const proxy = await proxyPromise
   env.ANTHROPIC_BASE_URL = proxy.baseUrl
   env.ANTHROPIC_API_KEY = proxy.token
   delete env.ANTHROPIC_AUTH_TOKEN
   return env
 }
 
-function sessionArgs (s) {
+function sessionArgs (s, mcpConfigPath) {
   const args = [
     '-p',
     '--input-format', 'stream-json',
@@ -314,11 +295,21 @@ async function spawnClaude (s) {
   } else {
     env = await prepareManagedEnv()
   }
-  const proc = spawn(claudeBin, sessionArgs(s), {
-    cwd: s.cwd,
-    stdio: ['pipe', 'pipe', 'pipe'],
-    env
-  })
+  const token = randomBytes(24).toString('hex')
+  const configPath = writeMcpConfig(token)
+  let proc
+  try {
+    proc = spawn(claudeBin, sessionArgs(s, configPath), {
+      cwd: s.cwd,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env
+    })
+    await once(proc, 'spawn')
+  } catch (err) {
+    rmSync(configPath, { force: true })
+    throw err
+  }
+  permissionOwners.set(token, { session: s, proc, configPath })
   s.proc = proc
   proc.stderr.setEncoding('utf8')
   proc.stderr.on('data', (d) => {
@@ -327,6 +318,7 @@ async function spawnClaude (s) {
   let buf = ''
   proc.stdout.setEncoding('utf8')
   proc.stdout.on('data', (chunk) => {
+    if (s.proc !== proc) return
     buf += chunk
     let idx
     while ((idx = buf.indexOf('\n')) >= 0) {
@@ -339,6 +331,9 @@ async function spawnClaude (s) {
     }
   })
   proc.on('close', (code) => {
+    permissionOwners.delete(token)
+    rmSync(configPath, { force: true })
+    if (s.proc !== proc) return
     const wasRunning = s.running
     s.proc = null
     if (wasRunning) {
@@ -378,7 +373,6 @@ function getOrCreateSession (sid) {
       aborted: false,
       sawResult: false,
       turnError: null,
-      lastUsage: undefined,
       approvalAbort: null,
       turnFinish: null,
       proc: null,
@@ -432,6 +426,7 @@ function handleStreamEvent (s, msg) {
     case 'assistant': {
       const content = msg.message?.content
       if (!Array.isArray(content)) break
+      let usage = usageFrom(msg.message.usage)
       for (const block of content) {
         if (!block) continue
         if (block.type === 'text' && typeof block.text === 'string') {
@@ -441,7 +436,7 @@ function handleStreamEvent (s, msg) {
             turn: s.turn,
             step: s.step,
             message: { role: 'assistant', content: [{ type: 'text', text: block.text }] },
-            usage: s.lastUsage
+            usage
           })
         } else if (block.type === 'thinking' && typeof block.thinking === 'string') {
           s.step++
@@ -450,7 +445,7 @@ function handleStreamEvent (s, msg) {
             turn: s.turn,
             step: s.step,
             message: { role: 'assistant', content: [{ type: 'reasoning', text: block.thinking }] },
-            usage: s.lastUsage
+            usage
           })
         } else if (block.type === 'tool_use') {
           s.step++
@@ -462,10 +457,14 @@ function handleStreamEvent (s, msg) {
             turn: s.turn,
             step: s.step,
             message: { role: 'assistant', content: [{ type: 'tool-call', id: callId, name, arguments: args }] },
-            usage: s.lastUsage
+            usage
           })
           emitDurable(s, 'tool/call', { callId, name, arguments: args })
+        } else {
+          continue
         }
+        // All content blocks belong to the same metered message.
+        usage = undefined
       }
       break
     }
@@ -502,7 +501,6 @@ function handleStreamEvent (s, msg) {
     }
     case 'result': {
       s.sawResult = true
-      s.lastUsage = usageFrom(msg.usage)
       if (msg.subtype === 'success' || msg.stop_reason || !msg.is_error) {
         emitDurable(s, 'turn/end', { reason: { kind: 'completed' } })
       } else {
@@ -551,6 +549,7 @@ async function drainQueue (s) {
     } catch (err) {
       emitDurable(s, 'turn/end', { reason: { kind: 'error', message: String(err?.message ?? err) } })
     } finally {
+      s.approvalAbort.abort()
       s.approvalAbort = null
       s.turnFinish = null
       if (s.queue.length === 0) {
@@ -566,11 +565,13 @@ async function cleanupAll () {
   for (const s of sessions.values()) {
     try { s.proc?.kill('SIGTERM') } catch {}
   }
+  for (const { configPath } of permissionOwners.values()) rmSync(configPath, { force: true })
+  permissionOwners.clear()
   for (const sock of pendingPermSockets) {
     try { sock.destroy() } catch {}
   }
   try { permServer.server.close() } catch {}
-  try { proxy?.close() } catch {}
+  try { (await proxyPromise)?.close() } catch {}
 }
 
 const sdk = createSdkServer({
@@ -642,3 +643,6 @@ const sdk = createSdkServer({
   }
 })
 void sdk
+
+process.on('SIGTERM', () => { cleanupAll().finally(() => process.exit(0)) })
+process.on('SIGINT', () => { cleanupAll().finally(() => process.exit(0)) })

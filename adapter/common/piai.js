@@ -74,31 +74,29 @@ function defaultModelSpec (provider, id, api, baseUrl, contextWindow = 262144, c
   }
 }
 
-// keyFileAuth is an ApiKeyAuth that rereads the key file on every resolve:
-// the org gateway renews its token in that file (ALCOVE_CUSTOM_API_KEY_FILE,
-// a yaml with `  <REF>: "<json string>"` lines under refs:), falling back to
-// the static ALCOVE_CUSTOM_API_KEY.
-function keyFileAuth () {
+// The gateway rotates the referenced JSON string in its YAML credentials file.
+export function readCustomFileKey () {
   const file = process.env.ALCOVE_CUSTOM_API_KEY_FILE
   const ref = process.env.ALCOVE_CUSTOM_API_KEY_REF || 'PRECINCT_GATEWAY_TOKEN'
-  const readFileKey = () => {
-    if (!file) return undefined
-    try {
-      for (const line of readFileSync(file, 'utf8').split('\n')) {
-        const m = line.match(/^\s*([A-Za-z0-9_]+):\s*("(?:[^"\\]|\\.)*")\s*$/)
-        if (m && m[1] === ref) {
-          try { return JSON.parse(m[2]) } catch { return undefined }
-        }
+  if (!file) return undefined
+  try {
+    for (const line of readFileSync(file, 'utf8').split('\n')) {
+      const m = line.match(/^\s*([A-Za-z0-9_]+):\s*("(?:[^"\\]|\\.)*")\s*$/)
+      if (m && m[1] === ref) {
+        try { return JSON.parse(m[2]) } catch { return undefined }
       }
-    } catch {}
-    return undefined
-  }
+    }
+  } catch {}
+  return undefined
+}
+
+function keyFileAuth () {
   return {
     name: 'Custom API key',
     login: async () => { throw new Error('custom route keys come from the environment') },
     resolve: async ({ ctx }) => {
-      const fromFile = readFileKey()
-      if (fromFile) return { auth: { apiKey: fromFile }, source: file }
+      const fromFile = readCustomFileKey()
+      if (fromFile) return { auth: { apiKey: fromFile }, source: process.env.ALCOVE_CUSTOM_API_KEY_FILE }
       const value = await ctx.env('ALCOVE_CUSTOM_API_KEY')
       if (value) return { auth: { apiKey: value }, source: 'ALCOVE_CUSTOM_API_KEY' }
       return undefined
@@ -106,7 +104,7 @@ function keyFileAuth () {
   }
 }
 
-function customHeaders () {
+export function customHeaders () {
   try {
     const h = JSON.parse(process.env.ALCOVE_CUSTOM_HEADERS || '{}')
     if (h && typeof h === 'object' && !Array.isArray(h)) return h

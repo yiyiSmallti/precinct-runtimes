@@ -4,7 +4,9 @@
 // and rejects every request without the random bearer.
 import { randomBytes, randomUUID } from 'node:crypto'
 import http from 'node:http'
-import { createPiAiRegistry } from '../common/piai.js'
+import { Readable } from 'node:stream'
+import { pipeline } from 'node:stream/promises'
+import { createPiAiRegistry, customHeaders, readCustomFileKey } from '../common/piai.js'
 
 function textOf (content) {
   if (typeof content === 'string') return content
@@ -114,6 +116,26 @@ function convertInput (payload, providerId, modelId) {
   return { systemPrompt: systemParts.join('\n\n'), messages, tools }
 }
 
+// Keep Claude's native message blocks, streaming mode and beta parameters intact.
+async function forwardCustomMessages (req, res, body, signal) {
+  const base = process.env.ALCOVE_CUSTOM_BASE_URL.replace(/\/+$/, '').replace(/\/v1$/, '')
+  const headers = new Headers(customHeaders())
+  for (const name of ['content-type', 'accept', 'anthropic-version', 'anthropic-beta']) {
+    if (!headers.has(name) && req.headers[name]) headers.set(name, req.headers[name])
+  }
+  const apiKey = readCustomFileKey() || process.env.ALCOVE_CUSTOM_API_KEY
+  if (apiKey) headers.set('x-api-key', apiKey)
+  // Never replay custom credentials to a redirect target.
+  const upstream = await fetch(base + req.url, { method: 'POST', headers, body, signal, redirect: 'manual' })
+  if (upstream.status >= 300 && upstream.status < 400) {
+    await upstream.body?.cancel()
+    throw new Error('Custom Anthropic endpoint returned a redirect')
+  }
+  res.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') || 'application/json' })
+  if (upstream.body) await pipeline(Readable.fromWeb(upstream.body), res)
+  else res.end()
+}
+
 export async function startMessagesProxy ({ getRoute }) {
   const token = randomBytes(24).toString('hex')
   let piaiPromise
@@ -131,20 +153,14 @@ export async function startMessagesProxy ({ getRoute }) {
       return
     }
     const urlPath = (req.url || '').split('?')[0]
-    if (req.method !== 'POST' || !urlPath.endsWith('/messages')) {
+    const { providerId, modelId, reasoningEffort } = getRoute()
+    const direct = providerId === 'custom' && process.env.ALCOVE_CUSTOM_API === 'anthropic-messages'
+    const validPath = direct
+      ? urlPath === '/v1/messages' || urlPath === '/v1/messages/count_tokens'
+      : urlPath.endsWith('/messages')
+    if (req.method !== 'POST' || !validPath) {
       res.writeHead(404, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify({ type: 'error', error: { type: 'not_found_error', message: `Unsupported endpoint ${req.method} ${urlPath}` } }))
-      return
-    }
-
-    let rawBody = ''
-    for await (const chunk of req) rawBody += chunk
-    let payload
-    try {
-      payload = JSON.parse(rawBody)
-    } catch {
-      res.writeHead(400, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'Invalid JSON body' } }))
       return
     }
 
@@ -152,7 +168,21 @@ export async function startMessagesProxy ({ getRoute }) {
     res.on('close', () => { if (!res.writableEnded) ac.abort() })
 
     try {
-      const { providerId, modelId, reasoningEffort } = getRoute()
+      let rawBody = ''
+      req.setEncoding('utf8')
+      for await (const chunk of req) rawBody += chunk
+      if (direct) {
+        await forwardCustomMessages(req, res, rawBody, ac.signal)
+        return
+      }
+      let payload
+      try {
+        payload = JSON.parse(rawBody)
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ type: 'error', error: { type: 'invalid_request_error', message: 'Invalid JSON body' } }))
+        return
+      }
       const { registry, resolveModel } = await ensureRegistry()
       const targetModel = resolveModel(providerId, modelId)
       const { systemPrompt, messages, tools } = convertInput(payload, providerId, targetModel.id)
@@ -257,9 +287,9 @@ export async function startMessagesProxy ({ getRoute }) {
     } catch (err) {
       if (!res.writableEnded) {
         if (!res.headersSent) {
-          res.writeHead(500, { 'Content-Type': 'application/json' })
+          res.writeHead(direct ? 502 : 500, { 'Content-Type': 'application/json' })
         }
-        res.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: String(err?.message ?? err) } }))
+        res.end(JSON.stringify({ type: 'error', error: { type: 'api_error', message: direct ? 'Custom Anthropic request failed' : String(err?.message ?? err) } }))
       } else {
         res.end()
       }

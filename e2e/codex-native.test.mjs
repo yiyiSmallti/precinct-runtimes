@@ -12,7 +12,7 @@ import path from 'node:path'
 import { Report, hostHarness, tmpdir, writeFakeCommand } from './harness.mjs'
 
 const report = new Report('codex-native 登记门控与本机隔离', 'codex-native.md')
-const sidecar = '/tmp/rt-bins/codex-sidecar'
+const sidecar = process.env.CODEX_TEST_SIDECAR || '/tmp/rt-bins/codex-sidecar'
 if (!fs.existsSync(sidecar)) {
   console.error('build the sidecar first: go build -ldflags "-X main.providerID=codex -X main.version=0.1.0" -o /tmp/rt-bins/codex-sidecar .')
   process.exit(2)
@@ -23,7 +23,7 @@ function fakeCodex (dir, versionOutput) {
     `#!/usr/bin/env node\nconsole.log(${JSON.stringify(versionOutput)})\n`)
 }
 
-async function gateCase (name, versionOutput, wantNative) {
+async function gateCase (name, versionOutput, wantNative, fresh = false) {
   const work = tmpdir('codex-gate-')
   const binDir = path.join(work, 'bin')
   fs.mkdirSync(binDir)
@@ -33,7 +33,7 @@ async function gateCase (name, versionOutput, wantNative) {
     ALCOVE_DATA_DIR: dataDir,
     PATH: binDir + path.delimiter + (process.env.PATH || '')
   }
-  const localPrefs = { value: { source: 'local', commandPath: fake } }
+  const localPrefs = fresh ? {} : { value: { source: 'local', commandPath: fake } }
   const h = hostHarness(sidecar, {
     env,
     answers: { 'settings.read': localPrefs, 'settings.write': {} }
@@ -47,6 +47,7 @@ async function gateCase (name, versionOutput, wantNative) {
     await h.waitFor(() => h.registrations.some((r) => r.kind === 'codex-native'), 4000).catch(() => {})
     const kinds = h.registrations.map((r) => r.kind)
     const hasNative = kinds.includes('codex-native')
+    if (fresh && kinds.includes('codex')) throw new Error('unexpected managed registration')
     if (hasNative !== wantNative) {
       throw new Error(`registrations ${kinds}, native ${hasNative}, want ${wantNative}`)
     }
@@ -65,6 +66,8 @@ async function gateCase (name, versionOutput, wantNative) {
 await gateCase('受支持版本 0.173.0：登记 codex-native（mode native、readOnly、--native）', 'codex-cli 0.173.0', true)
 await gateCase('受支持版本 0.172.x：登记 codex-native', '0.172.1', true)
 await gateCase('不受支持版本 0.170.0：不登记 codex-native', 'codex-cli 0.170.0', false)
+
+await gateCase('默认配置且未安装托管版本：独立登记 codex-native', 'codex-cli 0.173.0', true, true)
 
 // absent codex on PATH: empty bin dir without the fake
 {
@@ -91,47 +94,45 @@ await gateCase('不受支持版本 0.170.0：不登记 codex-native', 'codex-cli
   report.step('PATH 没有 codex：不登记 codex-native（托管仍登记）', err, '')
 }
 
-// native adapter leaves a fake HOME's .codex untouched: run the adapter
-// with --native against the fake codex and inspect the HOME afterwards.
-{
-  const work = tmpdir('codex-native-home-')
-  const binDir = path.join(work, 'bin')
-  fs.mkdirSync(binDir)
-  // fake codex that speaks just enough app-server: it never answers,
-  // the point is only that the adapter must not write ~/.codex.
-  writeFakeCommand(binDir, 'codex', `#!/usr/bin/env node
-const lines = []
-process.stdin.on('data', () => {})
-setInterval(() => {}, 1000)
+// Drive an actual prompt so the app-server is spawned in each mode.
+for (const native of [true, false]) {
+  const work = tmpdir('codex-child-')
+  const marker = path.join(work, 'observed.json')
+  const exe = writeFakeCommand(work, 'codex', `#!/usr/bin/env node
+const fs = require('node:fs')
+fs.writeFileSync(process.env.TEST_MARKER, JSON.stringify({
+  openai: process.env.OPENAI_API_KEY === 'synthetic-openai',
+  custom: process.env.OTHER_API_KEY === 'synthetic-other',
+  hasCustom: 'OTHER_API_KEY' in process.env,
+  managedHome: process.env.CODEX_HOME === process.env.PRECINCT_RUNTIME_STATE
+}))
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const m = JSON.parse(line)
+  if (m.id !== undefined) console.log(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: {} }))
+})
 `)
-  const fakeHome = path.join(work, 'home')
-  fs.mkdirSync(fakeHome)
-  const state = path.join(work, 'state')
-  fs.mkdirSync(state)
   const adapter = path.join(process.cwd(), 'adapter', 'codex', 'bin.js')
   const { spawn } = await import('node:child_process')
-  const child = spawn(process.execPath, [adapter, '--native'], {
+  const child = spawn(process.execPath, [adapter, ...(native ? ['--native'] : [])], {
     env: {
-      ...process.env,
-      PRECINCT_RUNTIME_BIN: path.join(binDir, 'codex'),
-      PRECINCT_RUNTIME_STATE: state,
-      PRECINCT_RUNTIME_DATA_DIR: work,
-      HOME: fakeHome,
-      ALCOVE_WORKTREE_GIT_WRITABLE: '/tmp/wtgit-x'
-    },
-    stdio: ['pipe', 'pipe', 'pipe']
+      PATH: process.env.PATH, HOME: work, TEST_MARKER: marker, PRECINCT_RUNTIME_BIN: exe,
+      PRECINCT_RUNTIME_STATE: path.join(work, 'state'),
+      OPENAI_API_KEY: 'synthetic-openai', OTHER_API_KEY: 'synthetic-other'
+    }, stdio: ['pipe', 'ignore', 'pipe']
   })
   let err = null
   try {
-    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { cwd: work } }) + '\n')
-    await new Promise((resolve) => setTimeout(resolve, 2500))
-    child.kill()
-    const dotCodex = path.join(fakeHome, '.codex')
-    if (fs.existsSync(dotCodex)) {
-      throw new Error(`fake HOME .codex was written: ${fs.readdirSync(dotCodex)}`)
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { cwd: work, provider: 'openai' } }) + '\n')
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 'test', contentBlocks: [] } }) + '\n')
+    const deadline = Date.now() + 5000
+    while (!fs.existsSync(marker) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25))
+    const obs = JSON.parse(fs.readFileSync(marker, 'utf8'))
+    if (!obs.openai || obs.custom !== native || obs.hasCustom !== native || obs.managedHome === native) {
+      throw new Error('app-server credential or home isolation mismatch')
     }
-  } catch (e) { err = e } finally { try { child.kill() } catch {} }
-  report.step('本机模式运行不写 ~/.codex', err, '')
+    if (fs.existsSync(path.join(work, '.codex'))) throw new Error('unexpected write to ~/.codex')
+  } catch (e) { err = e } finally { child.kill() }
+  report.step(native ? '本机 app-server 保留两种 API Key，用户主目录无写入' : '托管 app-server 只保留选中凭据并使用隔离目录', err)
 }
 
 report.write(`node ${process.version} · ${process.platform}/${process.arch} · ${new Date().toISOString()}`)

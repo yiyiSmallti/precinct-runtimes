@@ -12,7 +12,10 @@
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import net from 'node:net'
-import os from 'node:os'
+import http from 'node:http'
+import assert from 'node:assert/strict'
+import { randomBytes } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
 import path from 'node:path'
 import { Report, tmpdir } from './harness.mjs'
 
@@ -21,7 +24,7 @@ const adapter = path.join(process.cwd(), 'adapter', 'claude-code', 'bin.js')
 const fakeClaudeSrc = path.join(process.cwd(), 'e2e', 'fixtures', 'fake-claude.mjs')
 
 // ---- fake bridge: unix socket speaking alcove-bridge/1 -------------------
-function fakeBridge (socketPath, { outcome = 'allowed-once', drop = false, seen } = {}) {
+function fakeBridge (socketPath, { outcome = 'allowed-once', drop = false, seen, onAsk, onCancel } = {}) {
   const server = net.createServer((socket) => {
     let buf = ''
     socket.setEncoding('utf8')
@@ -38,8 +41,11 @@ function fakeBridge (socketPath, { outcome = 'allowed-once', drop = false, seen 
           socket.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\n')
         } else if (msg.method === 'approval.ask') {
           seen?.push(msg.params)
+          if (onAsk) { onAsk(msg, socket); continue }
           if (drop) continue // never answer: simulates a stuck bridge
           socket.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { outcome } }) + '\n')
+        } else if (msg.method === 'request.cancel') {
+          onCancel?.(msg.params.requestId)
         }
       }
     })
@@ -323,6 +329,164 @@ function cleanup (res, bridge) {
   } catch (e) { err = e }
   report.step('转换器：只绑 loopback，无 bearer/错 bearer 一律拒绝', err, '')
 }
+
+async function until (fn) {
+  const expires = Date.now() + 5000
+  while (!fn()) {
+    if (Date.now() > expires) throw new Error('timed out waiting for scenario')
+    await delay(10)
+  }
+}
+
+async function scenario (name, behavior, run) {
+  const work = tmpdir('review-')
+  const log = path.join(work, 'log')
+  const state = path.join(work, 'state')
+  let drv
+  let err
+  try {
+    const start = async (env = {}, provider = 'anthropic') => {
+      drv = driveAdapter({ env: {
+        PRECINCT_RUNTIME_BIN: installFakeClaude(work), PRECINCT_RUNTIME_STATE: state,
+        PRECINCT_RUNTIME_DATA_DIR: work, FAKE_CLAUDE_LOG: log, FAKE_CLAUDE_BEHAVIOR: behavior, ...env
+      } })
+      await drv.call('initialize', { cwd: work, provider, model: 'test' })
+      return {
+        drv, prompt: (id, text) => drv.call('session/prompt', { sessionId: id, contentBlocks: [{ type: 'text', text }] }),
+        wait: (id) => drv.call('session/wait', { sessionId: id })
+      }
+    }
+    await run({ work, start, state, entries: () => readLog(log) })
+  } catch (e) { err = e } finally { drv?.kill() }
+  report.step(name, err)
+}
+
+await scenario('并发审批按来源会话绑定；取消仅撤回对应审批', 'perm', async ({ work, start, entries }) => {
+  const asks = []
+  const cancelled = []
+  const socketPath = path.join(work, 'bridge.sock')
+  const bridge = await fakeBridge(socketPath, {
+    onAsk: (m, socket) => asks.push({ m, socket }), onCancel: (id) => cancelled.push(id)
+  })
+  try {
+    const { prompt, wait } = await start({ ALCOVE_BRIDGE_HOST: socketPath, ALCOVE_BRIDGE_HOST_TOKEN: 'local-test' })
+    await prompt('first', 'one')
+    await until(() => asks.length === 1)
+    await prompt('second', 'two')
+    await until(() => asks.length === 2)
+    assert.deepEqual(asks.map(({ m }) => m.params.sessionId), ['first', 'second'])
+    const send = (socket, obj) => socket.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\n')
+    send(asks[1].socket, { id: 234, method: 'session.cancel', params: { sessionId: 'second' } })
+    await until(() => cancelled.length > 0)
+    assert.deepEqual(cancelled, [asks[1].m.params.requestId])
+    for (const { m, socket } of asks) send(socket, { id: m.id, result: { outcome: 'allowed-once' } })
+    await Promise.all([wait('first'), wait('second')])
+    assert.equal(entries().filter(e => e.decision?.behavior === 'allow').length, 1)
+  } finally { bridge.close() }
+})
+
+// Exercise the MCP entry point with a retired or missing capability. Keep it in memory.
+async function permissionDecision (server, env) {
+  const child = spawn(server.command, server.args, { env: { PATH: process.env.PATH, ...env }, stdio: ['pipe', 'pipe', 'pipe'] })
+  try {
+    child.stdin.write(JSON.stringify({
+      jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'approve', arguments: { tool_name: 'Read', input: {}, tool_use_id: 'retired' } }
+    }) + '\n')
+    let line = ''
+    for await (const chunk of child.stdout) {
+      line += chunk
+      if (line.includes('\n')) return JSON.parse(JSON.parse(line).result.content[0].text)
+    }
+    throw new Error('MCP exited without decision')
+  } finally { child.kill() }
+}
+
+await scenario('旧进程迟到的 result 和 close 不结束替换进程的回合', 'replace', async ({ work, start, entries }) => {
+  const ready = path.join(work, 'ready')
+  const release = path.join(work, 'release')
+  const asks = []
+  const socketPath = path.join(work, 'bridge.sock')
+  const bridge = await fakeBridge(socketPath, { seen: asks })
+  try {
+    const { drv, prompt, wait } = await start({
+      FAKE_REPLACEMENT_READY: ready, FAKE_RELEASE_TURN: release,
+      ALCOVE_BRIDGE_HOST: socketPath, ALCOVE_BRIDGE_HOST_TOKEN: 'synthetic'
+    })
+    await prompt('s', 'first')
+    await wait('s')
+    const args = entries().find(e => e.kind === 'spawn').argv
+    const oldConfig = args[args.indexOf('--mcp-config') + 1]
+    assert.equal(fs.statSync(oldConfig).mode & 0o777, 0o600)
+    const oldServer = JSON.parse(fs.readFileSync(oldConfig, 'utf8')).mcpServers.alcove
+    assert(!oldServer.args.some(arg => arg.includes(oldServer.env.ALCOVE_PERMISSION_TOKEN)))
+    assert(!args.some(arg => arg.includes(oldServer.env.ALCOVE_PERMISSION_TOKEN)))
+    const nextDir = path.join(work, 'next')
+    fs.mkdirSync(nextDir)
+    await drv.call('session/working-directory/set', { sessionId: 's', path: nextDir })
+    await prompt('s', 'hold')
+    await until(() => fs.existsSync(ready) && !fs.existsSync(oldConfig))
+    assert.equal((await permissionDecision(oldServer, oldServer.env)).behavior, 'deny')
+    assert.equal((await permissionDecision(oldServer, {})).behavior, 'deny')
+    assert.equal(asks.length, 0)
+    assert.equal(drv.events.filter(e => e.event.type === 'turn/end').length, 1)
+    fs.writeFileSync(release, '')
+    await wait('s')
+    await prompt('s', 'reuse')
+    await wait('s')
+    assert.equal(drv.events.filter(e => e.event.type === 'turn/end').length, 3)
+    assert.equal(entries().filter(e => e.kind === 'spawn').length, 2)
+  } finally { bridge.close() }
+})
+
+await scenario('连续两轮使用当前 assistant 用量，多内容块只记一次', 'plain', async ({ start }) => {
+  const { drv, prompt, wait } = await start()
+  for (const turn of [1, 2]) {
+    await prompt('s', 'test')
+    await wait('s')
+    const usage = drv.events.filter(e => e.event.type === 'assistant/message' && e.event.data.turn === turn)
+      .map(e => e.event.data.usage).filter(Boolean)
+    assert.deepEqual(usage, [{ inputTokens: turn * 100, outputTokens: turn * 10, cacheReadTokens: 0, cacheWriteTokens: 0 }])
+  }
+})
+
+await scenario('自定义 Anthropic 请求保留消息与请求头，凭据轮换和回落均在同一进程生效', 'http', async ({ work, start, entries }) => {
+  const file = path.join(work, 'credentials')
+  const fallback = randomBytes(16).toString('hex')
+  let expected
+  const seen = []
+  const upstream = http.createServer(async (req, res) => {
+    let body = ''
+    for await (const chunk of req) body += chunk
+    seen.push({
+      auth: req.headers['x-api-key'] === expected && !req.headers.authorization,
+      route: req.url, beta: req.headers['anthropic-beta'], source: req.headers['x-source'],
+      prompt: JSON.parse(body).messages[0].content
+    })
+    res.end(JSON.stringify({ content: [{ type: 'text', text: 'ack' }] }))
+  })
+  await new Promise(resolve => upstream.listen(0, '127.0.0.1', resolve))
+  try {
+    const { prompt, wait } = await start({
+      ALCOVE_CUSTOM_API: 'anthropic-messages', ALCOVE_CUSTOM_BASE_URL: `http://127.0.0.1:${upstream.address().port}/gateway/v1`,
+      ALCOVE_CUSTOM_HEADERS: '{"x-source":"fixture"}', ALCOVE_CUSTOM_API_KEY_REF: 'TEST',
+      ALCOVE_CUSTOM_API_KEY_FILE: file, ALCOVE_CUSTOM_API_KEY: fallback
+    }, 'custom')
+    for (const step of ['first', 'rotated', 'fallback']) {
+      if (step === 'fallback') { fs.unlinkSync(file); expected = fallback } else {
+        expected = randomBytes(16).toString('hex')
+        fs.writeFileSync(file, `refs:\n  TEST: ${JSON.stringify(expected)}\n`, { mode: 0o600 })
+      }
+      await prompt('s', step)
+      await wait('s')
+      assert.deepEqual(seen.at(-1), { auth: true, route: '/gateway/v1/messages?beta=true', beta: 'test-version', source: 'fixture', prompt: step })
+    }
+    const exchanges = entries().filter(e => e.kind === 'http')
+    assert.equal(exchanges.length, 3)
+    assert(exchanges.every(e => e.status === 200 && e.ok && e.isolated))
+    assert.equal(entries().filter(e => e.kind === 'spawn').length, 1)
+  } finally { upstream.close() }
+})
 
 report.write(`node ${process.version} · ${process.platform}/${process.arch} · ${new Date().toISOString()}`)
 process.exit(report.failures ? 1 : 0)

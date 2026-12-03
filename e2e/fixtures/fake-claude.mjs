@@ -8,6 +8,7 @@
 //                         use before finishing; 'plain' just answers text.
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
+import { setTimeout as delay } from 'node:timers/promises'
 import readline from 'node:readline'
 
 const logPath = process.env.FAKE_CLAUDE_LOG || ''
@@ -29,7 +30,7 @@ log({
   argv,
   env: {
     CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR ?? null,
-    ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY ?? null,
+    hasAnthropicApiKey: Boolean(process.env.ANTHROPIC_API_KEY),
     ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL ?? null,
     ALCOVE_READ_ONLY: process.env.ALCOVE_READ_ONLY ?? null,
     hasSoul: Boolean(process.env.ALCOVE_SOUL_FILE),
@@ -54,7 +55,7 @@ function invokePermission (toolName, input, toolUseId) {
     }
     const srv = config.mcpServers?.alcove
     if (!srv) { resolve({ behavior: 'deny', message: 'no alcove server in config' }); return }
-    const child = spawn(srv.command, srv.args, { stdio: ['pipe', 'pipe', 'pipe'] })
+    const child = spawn(srv.command, srv.args, { env: { ...process.env, ...srv.env }, stdio: ['pipe', 'pipe', 'pipe'] })
     let out = ''
     child.stdout.setEncoding('utf8')
     const pending = new Map()
@@ -108,6 +109,16 @@ if (argv.includes('--version')) {
 
 emit({ type: 'system', subtype: 'init', session_id: sessionId })
 
+let turn = 0
+if (behavior === 'replace') {
+  process.on('SIGTERM', async () => {
+    // The old process exits only after the new process has its own pending turn.
+    while (!fs.existsSync(process.env.FAKE_REPLACEMENT_READY)) await delay(10)
+    emit({ type: 'result', subtype: 'success' })
+    process.exit(0)
+  })
+}
+
 const rl = readline.createInterface({ input: process.stdin, terminal: false })
 rl.on('line', async (line) => {
   if (!line.trim()) return
@@ -115,8 +126,29 @@ rl.on('line', async (line) => {
   try { msg = JSON.parse(line) } catch { return }
   if (msg.type !== 'user') return
   const text = typeof msg.message?.content === 'string' ? msg.message.content : ''
-  if (behavior === 'plain') {
-    emit({ type: 'assistant', message: { content: [{ type: 'text', text: 'fake answer: ' + text.slice(0, 40) }] } })
+  turn++
+  if (behavior === 'replace' && text === 'hold') {
+    fs.writeFileSync(process.env.FAKE_REPLACEMENT_READY, '')
+    while (!fs.existsSync(process.env.FAKE_RELEASE_TURN)) await delay(10)
+  }
+  if (behavior === 'http') {
+    const url = process.env.ANTHROPIC_BASE_URL
+    const res = await fetch(url + '/v1/messages?beta=true', {
+      method: 'POST',
+      headers: {
+        'x-api-key': process.env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01',
+        'content-type': 'application/json', 'anthropic-beta': 'test-version'
+      },
+      body: JSON.stringify({ model: 'test', max_tokens: 12, messages: [{ role: 'user', content: text }] })
+    })
+    const payload = await res.json()
+    log({ kind: 'http', status: res.status, ok: payload.content?.[0]?.text === 'ack',
+      isolated: !process.env.ALCOVE_CUSTOM_HEADERS && !process.env.ALCOVE_CUSTOM_API_KEY_FILE && !process.env.ALCOVE_CUSTOM_API_KEY })
+  }
+  if (behavior !== 'perm') {
+    emit({ type: 'assistant', message: { usage: { input_tokens: turn * 100, output_tokens: turn * 10 }, content: [
+      { type: 'thinking', thinking: 'thinking' }, { type: 'text', text: 'fake answer: ' + text.slice(0, 40) }
+    ] } })
     emit({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } })
     return
   }
