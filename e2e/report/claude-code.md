@@ -1,6 +1,6 @@
 # claude-code
 
-node v24.22.1 · darwin/arm64 · 2026-12-03T11:25:32.873Z
+node v24.22.3 · linux/x64 · 2026-12-03T18:51:12.249Z
 
 | 步骤 | 结果 | 说明 |
 | --- | --- | --- |
@@ -15,3 +15,6 @@ node v24.22.1 · darwin/arm64 · 2026-12-03T11:25:32.873Z
 | 旧进程迟到的 result 和 close 不结束替换进程的回合 | PASS |  |
 | 连续两轮使用当前 assistant 用量，多内容块只记一次 | PASS |  |
 | 自定义 Anthropic 请求保留消息与请求头，凭据轮换和回落均在同一进程生效 | PASS |  |
+| Windows npm 垫片 claude.cmd：解析到 cli.js 由 node 启动，参数原样传入 | FAIL | Expected values to be strictly equal:
+
+0 !== 1 |

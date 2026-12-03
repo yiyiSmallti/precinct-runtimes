@@ -17,6 +17,7 @@ import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { Report, tmpdir } from './harness.mjs'
 
 const report = new Report('claude-code 适配器', 'claude-code.md')
@@ -486,6 +487,25 @@ await scenario('自定义 Anthropic 请求保留消息与请求头，凭据轮�
     assert(exchanges.every(e => e.status === 200 && e.ok && e.isolated))
     assert.equal(entries().filter(e => e.kind === 'spawn').length, 1)
   } finally { upstream.close() }
+})
+
+await scenario('Windows npm 垫片 claude.cmd：解析到 cli.js 由 node 启动，参数原样传入', 'plain', async ({ work, start, entries }) => {
+  const npmDir = path.join(work, 'npm')
+  const pkgDir = path.join(npmDir, 'node_modules', '@anthropic-ai', 'claude-code')
+  fs.mkdirSync(pkgDir, { recursive: true })
+  fs.writeFileSync(path.join(pkgDir, 'cli.js'), `import(${JSON.stringify(pathToFileURL(fakeClaudeSrc).href)})\n`)
+  // Same tail line as npm's cmd-shim output.
+  const shim = path.join(npmDir, 'claude.cmd')
+  fs.writeFileSync(shim, '@ECHO off\r\nSETLOCAL\r\nSET dp0=%~dp0\r\n' +
+    'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js" %*\r\n')
+  const { drv, prompt, wait } = await start({ PRECINCT_RUNTIME_BIN: shim })
+  await prompt('s', 'via shim')
+  await wait('s')
+  const spawned = entries().filter(e => e.kind === 'spawn')
+  assert.equal(spawned.length, 1)
+  assert(spawned[0].argv.includes('--mcp-config'))
+  const ends = drv.events.filter(e => e.event.type === 'turn/end').map(e => e.event.data.reason.kind)
+  assert.deepEqual(ends, ['completed'])
 })
 
 report.write(`node ${process.version} · ${process.platform}/${process.arch} · ${new Date().toISOString()}`)

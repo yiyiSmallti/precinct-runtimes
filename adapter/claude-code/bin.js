@@ -39,6 +39,17 @@ if (!claudeBin || !existsSync(claudeBin)) {
   process.exit(1)
 }
 
+// Node cannot spawn .cmd/.bat shims directly, and cmd.exe would mangle the
+// multi-line prompt arguments: run the npm shim's target script with node.
+function resolveLaunch (bin) {
+  if (!/\.(cmd|bat)$/i.test(bin)) return { command: bin, args: [] }
+  const dir = path.dirname(bin)
+  const m = readFileSync(bin, 'utf8').match(/"([^"]+\.[cm]?js)"\s+%\*/i)
+  if (!m) throw new Error(`cannot resolve the script behind ${bin}`)
+  const script = m[1].replace(/%~?dp0%?\\?/gi, dir + path.sep).replace(/[\\/]/g, path.sep)
+  return { command: process.execPath, args: [path.resolve(dir, script)] }
+}
+
 mkdirSync(stateRoot, { recursive: true, mode: 0o700 })
 const sessionMapPath = path.join(stateRoot, 'session-map.json')
 
@@ -299,7 +310,8 @@ async function spawnClaude (s) {
   const configPath = writeMcpConfig(token)
   let proc
   try {
-    proc = spawn(claudeBin, sessionArgs(s, configPath), {
+    const launch = resolveLaunch(claudeBin)
+    proc = spawn(launch.command, [...launch.args, ...sessionArgs(s, configPath)], {
       cwd: s.cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
       env
