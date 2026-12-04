@@ -12,7 +12,9 @@ import {
   collectManagedCliSkills,
   createPersonalProfileReader,
   discoverPersonalSkills,
-  loadSoulOnce
+  loadSoulOnce,
+  pluginSkillDirs,
+  withSkillInvocations
 } from '../common/context.js'
 import { connectOriel } from '../common/oriel.js'
 import { createSdkServer } from '../common/sdk-server.js'
@@ -243,6 +245,10 @@ class PiSession {
         args.push('--skill', personalSkillsDir)
       }
     }
+    // Pi lists these itself and leaves out disable-model-invocation skills.
+    for (const dir of pluginSkillDirs()) {
+      if (existsSync(dir)) args.push('--skill', dir)
+    }
 
     const childEnv = {
       ...process.env,
@@ -462,7 +468,7 @@ class PiSession {
     }
 
     if (this.running) {
-      await this.rpc('follow_up', { message: text })
+      await this.rpc('follow_up', { message: withSkillInvocations(text, this.cwd) })
       return messageId
     }
 
@@ -472,7 +478,7 @@ class PiSession {
     this.aborted = false
     this.setStatus('running')
     try {
-      const res = await this.rpc('prompt', { message: text })
+      const res = await this.rpc('prompt', { message: withSkillInvocations(text, this.cwd) })
       if (res?.disposition === 'handled') {
         this.emitDurable('turn/end', { reason: { kind: 'completed' } })
         this.setStatus('idle')
