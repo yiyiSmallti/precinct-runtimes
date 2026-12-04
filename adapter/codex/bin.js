@@ -18,6 +18,7 @@ import {
 import { BROWSER_TOOL_DEFS, connectOriel } from '../common/oriel.js'
 import { createSdkServer } from '../common/sdk-server.js'
 import { resolveLaunch } from '../common/shim.js'
+import { McpClient, readMcpConfig, createMcpSampler } from '../common/mcp.js'
 import { startResponsesProxy } from './responses-proxy.js'
 
 // --native (codex-native): the user's own codex, login and config; Alcove
@@ -49,6 +50,7 @@ function saveSessionMap (map) {
   renameSync(tmp, sessionMapPath)
 }
 
+const mcpConfig = readMcpConfig()
 const soul = loadSoulOnce()
 const readPersonalProfile = createPersonalProfileReader()
 const sessionMap = loadSessionMap() // alcoveSessionId -> codexThreadId
@@ -161,7 +163,7 @@ function threadSandbox () {
   return READ_ONLY ? 'read-only' : 'workspace-write'
 }
 
-function buildDynamicTools () {
+async function buildDynamicTools (s) {
   const specs = [
     {
       type: 'function',
@@ -180,6 +182,7 @@ function buildDynamicTools () {
       })
     }
   }
+  specs.push(...(await s.mcp.list()).map(def => ({ type: 'function', ...def })))
   return specs
 }
 
@@ -440,6 +443,14 @@ async function handleServerRequest (method, params) {
         text = JSON.stringify({ answers }, null, 2)
       } else if (oriel && BROWSER_TOOL_DEFS.some((d) => d.name === toolName)) {
         text = await oriel.invokeTool(toolName, args)
+      } else if (s?.running && s.mcp.has(toolName)) {
+        const result = await s.mcp.call(toolName, args, signal)
+        emitDurable(s, 'tool/result', {
+          message: { role: 'tool', toolCallId: callId, toolName, isError: result.isError, content: result.content }
+        })
+        return { success: !result.isError, contentItems: result.content.map(b => b.type === 'image'
+          ? { type: 'inputImage', imageUrl: `data:${b.mimeType};base64,${b.data}` }
+          : { type: 'inputText', text: b.text }) }
       } else {
         throw new Error(`Unsupported dynamic tool: ${toolName}`)
       }
@@ -628,6 +639,13 @@ function getOrCreateSession (sid) {
       queue: [],
       waiters: []
     }
+    s.provider = defaultProvider
+    s.model = defaultModel
+    s.mcp = new McpClient(NATIVE ? {} : mcpConfig, {
+      namesFile: path.join(stateRoot, 'mcp-tool-names.json'),
+      reservedNames: ['ask_user_question', 'shell', 'shell_command', 'exec_command', 'write_stdin', 'apply_patch', 'read_file', 'list_dir', 'grep_files', 'view_image', 'web', 'update_plan', 'spawn_agent', 'send_input', 'wait_agent', 'close_agent', 'request_user_input', ...(oriel ? BROWSER_TOOL_DEFS.map(d => d.name) : [])],
+      sample: createMcpSampler(() => ({ providerId: s.provider, modelId: s.model }))
+    })
     if (s.threadId) threadToSession.set(s.threadId, sid)
     sessions.set(sid, s)
   }
@@ -667,6 +685,7 @@ function setStatus (s, status) {
 async function ensureSessionThread (s) {
   const { providerName } = await ensureAppServer()
   const devInstructions = NATIVE ? undefined : buildDeveloperInstructions(s.cwd)
+  await s.mcp.list()
   if (s.threadId && s.threadLoaded) return s.threadId
   if (s.threadId) {
     try {
@@ -696,7 +715,7 @@ async function ensureSessionThread (s) {
     approvalPolicy: 'on-request',
     approvalsReviewer: 'user',
     developerInstructions: devInstructions,
-    dynamicTools: buildDynamicTools()
+    dynamicTools: await buildDynamicTools(s)
   })
   const tid = res?.thread?.id
   if (!tid) throw new Error('Codex thread/start returned no thread id')
@@ -818,6 +837,7 @@ const sdk = createSdkServer({
 })
 
 async function cleanupAll () {
+  await Promise.all([...sessions.values()].map(s => { s.approvalAbort?.abort(); return s.mcp.close() }))
   if (appProc) {
     try { appProc.stdin.end() } catch {}
     try { appProc.kill('SIGTERM') } catch {}

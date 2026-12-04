@@ -26,13 +26,18 @@ import {
   loadSoulOnce,
   withSkillInvocations
 } from '../common/context.js'
+import { mcpServerEnv, readMcpConfig } from '../common/mcp.js'
 import { connectOriel } from '../common/oriel.js'
 import { createSdkServer } from '../common/sdk-server.js'
 import { resolveLaunch } from '../common/shim.js'
 import { startMessagesProxy } from './messages-proxy.js'
 
 const NATIVE = process.argv.includes('--native')
-const READ_ONLY = process.env.ALCOVE_READ_ONLY === '1'
+const READ_ONLY = Boolean(process.env.ALCOVE_READ_ONLY)
+const hostMcpServers = readMcpConfig()
+const pluginMcpServers = NATIVE || READ_ONLY
+  ? []
+  : Object.entries(hostMcpServers).filter(([name]) => name.toLowerCase() !== 'alcove')
 const claudeBin = process.env.PRECINCT_RUNTIME_BIN
 const stateRoot = process.env.PRECINCT_RUNTIME_STATE || path.join(os.tmpdir(), 'alcove-claude-state')
 const dataDir = process.env.PRECINCT_RUNTIME_DATA_DIR || stateRoot
@@ -203,17 +208,43 @@ void oriel
 
 const permServer = await startPermissionServer()
 
+function removeMcpConfig (configPath) {
+  rmSync(`${configPath}.plugins.json`, { force: true })
+  rmSync(configPath, { force: true })
+}
+
 function writeMcpConfig (token) {
   const configPath = path.join(stateRoot, `alcove-mcp-${randomUUID()}.json`)
-  writeFileSync(configPath, JSON.stringify({
-    mcpServers: {
-      alcove: {
-        command: process.execPath,
-        args: [path.join(path.dirname(fileURLToPath(import.meta.url)), 'alcove-mcp.js'), permServer.endpoint],
-        env: { ALCOVE_PERMISSION_TOKEN: token }
+  const pluginsPath = `${configPath}.plugins.json`
+  const mcpServers = {
+    alcove: {
+      command: process.execPath,
+      args: [fileURLToPath(new URL('./alcove-mcp.js', import.meta.url)), permServer.endpoint],
+      env: { ALCOVE_PERMISSION_TOKEN: token }
+    }
+  }
+  const privateFile = { flag: 'wx', mode: 0o600 }
+  try {
+    if (pluginMcpServers.length) {
+      const launcher = fileURLToPath(new URL('./plugin-mcp-launch.js', import.meta.url))
+      // Claude builds its own child environment and expands variables in MCP
+      // entries. Keep the plugin's exact argv, cwd and filtered env in a private file.
+      const launches = Object.fromEntries(pluginMcpServers.map(([name, { command, args, cwd, env }]) => [
+        name, { command, args, cwd, env: mcpServerEnv(env) }
+      ]))
+      writeFileSync(pluginsPath, JSON.stringify(launches), privateFile)
+      for (const [name] of pluginMcpServers) {
+        Object.defineProperty(mcpServers, name, {
+          enumerable: true,
+          value: { command: process.execPath, args: [launcher, pluginsPath, name] }
+        })
       }
     }
-  }), { flag: 'wx', mode: 0o600 })
+    writeFileSync(configPath, JSON.stringify({ mcpServers }), privateFile)
+  } catch (err) {
+    removeMcpConfig(configPath)
+    throw err
+  }
   return configPath
 }
 
@@ -281,9 +312,10 @@ function sessionArgs (s, mcpConfigPath) {
       args.push('--append-system-prompt', instructions)
     }
   }
-  if (READ_ONLY) {
-    args.push('--disallowedTools', 'Edit', 'Write', 'NotebookEdit', 'Bash')
-  }
+  if (READ_ONLY) args.push('--disallowedTools', 'Edit', 'Write', 'NotebookEdit', 'Bash')
+  // Claude's subagents inherit the CLI's MCP servers and cannot be filtered
+  // per server; they keep plugin tools rather than losing subagents and
+  // skills altogether (Charter protocols, 插件 MCP 与宿主调用).
   if (s.claudeSessionId) {
     args.push('--resume', s.claudeSessionId)
   }
@@ -312,7 +344,7 @@ async function spawnClaude (s) {
     })
     await once(proc, 'spawn')
   } catch (err) {
-    rmSync(configPath, { force: true })
+    removeMcpConfig(configPath)
     throw err
   }
   permissionOwners.set(token, { session: s, proc, configPath })
@@ -338,7 +370,7 @@ async function spawnClaude (s) {
   })
   proc.on('close', (code) => {
     permissionOwners.delete(token)
-    rmSync(configPath, { force: true })
+    removeMcpConfig(configPath)
     if (s.proc !== proc) return
     const wasRunning = s.running
     s.proc = null
@@ -571,7 +603,7 @@ async function cleanupAll () {
   for (const s of sessions.values()) {
     try { s.proc?.kill('SIGTERM') } catch {}
   }
-  for (const { configPath } of permissionOwners.values()) rmSync(configPath, { force: true })
+  for (const { configPath } of permissionOwners.values()) removeMcpConfig(configPath)
   permissionOwners.clear()
   for (const sock of pendingPermSockets) {
     try { sock.destroy() } catch {}

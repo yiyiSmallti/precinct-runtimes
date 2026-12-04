@@ -5,6 +5,7 @@
 //     past resolution.
 //  3. native adapter runs write into the user's ~/.codex (they must not:
 //     config.toml/CODEX_HOME stay untouched).
+//  4. a real codex later on the inherited PATH masks removal of the fixture.
 // Run: node e2e/codex-native.test.mjs   (report: e2e/report/codex-native.md)
 import fs from 'node:fs'
 import os from 'node:os'
@@ -73,9 +74,12 @@ await gateCase('默认配置且未安装托管版本：独立登记 codex-native
   const work = tmpdir('codex-gate-')
   const binDir = path.join(work, 'bin')
   fs.mkdirSync(binDir)
+  const nodeBin = path.join(binDir, process.platform === 'win32' ? 'node.exe' : 'node')
+  if (process.platform === 'win32') fs.copyFileSync(process.execPath, nodeBin)
+  else fs.symlinkSync(process.execPath, nodeBin)
   const fake = fakeCodex(binDir, 'codex-cli 0.173.0')
   const h = hostHarness(sidecar, {
-    env: { ALCOVE_DATA_DIR: path.join(work, 'data'), PATH: binDir + path.delimiter + (process.env.PATH || '') },
+    env: { ALCOVE_DATA_DIR: path.join(work, 'data'), PATH: binDir },
     answers: { 'settings.read': {}, 'settings.write': {} }
   })
   let err = null

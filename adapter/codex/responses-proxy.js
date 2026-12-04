@@ -13,6 +13,18 @@ function extractContentText (content) {
   }).filter(Boolean).join('\n')
 }
 
+// Dynamic MCP results may carry images in Responses function_call_output.
+function convertContent (content) {
+  if (typeof content === 'string') return [{ type: 'text', text: content }]
+  if (!Array.isArray(content)) return []
+  return content.flatMap(part => {
+    if (typeof part?.text === 'string') return [{ type: 'text', text: part.text }]
+    const url = part?.image_url?.url || part?.image_url
+    const match = typeof url === 'string' && /^data:([^;,]+);base64,(.+)$/s.exec(url)
+    return match ? [{ type: 'image', mimeType: match[1], data: match[2] }] : []
+  })
+}
+
 function convertResponsesInput (payload, providerId, modelId) {
   const systemParts = []
   if (typeof payload.instructions === 'string' && payload.instructions.trim()) {
@@ -64,10 +76,11 @@ function convertResponsesInput (payload, providerId, modelId) {
       if (role === 'system' || role === 'developer' || role === 'user') {
         flushAssistant()
         seenUser = true
-        if (text) {
+        const content = convertContent(item.content)
+        if (content.length) {
           messages.push({
             role: 'user',
-            content: [{ type: 'text', text }],
+            content,
             timestamp: Date.now()
           })
         }
@@ -121,12 +134,12 @@ function convertResponsesInput (payload, providerId, modelId) {
     if (item.type === 'function_call_output' || item.type === 'custom_tool_call_output') {
       flushAssistant()
       const callId = item.call_id || ''
-      const outText = typeof item.output === 'string' ? item.output : extractContentText(item.output)
+      const content = convertContent(item.output)
       messages.push({
         role: 'toolResult',
         toolCallId: callId,
         toolName: callNames.get(callId) || 'tool',
-        content: [{ type: 'text', text: outText }],
+        content,
         isError: false,
         timestamp: Date.now()
       })

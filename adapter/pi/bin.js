@@ -16,7 +16,8 @@ import {
   pluginSkillDirs,
   withSkillInvocations
 } from '../common/context.js'
-import { connectOriel } from '../common/oriel.js'
+import { McpClient, readMcpConfig, createMcpSampler } from '../common/mcp.js'
+import { BROWSER_TOOL_DEFS, connectOriel } from '../common/oriel.js'
 import { createSdkServer } from '../common/sdk-server.js'
 import { resolveLaunch } from '../common/shim.js'
 
@@ -45,6 +46,7 @@ writeFileSync(path.join(agentDir, 'settings.json'), JSON.stringify({
   compaction: { enabled: Boolean(compactionCfg.auto) }
 }, null, 2) + '\n', { mode: 0o600 })
 
+const mcpConfig = readMcpConfig()
 const soul = loadSoulOnce()
 const readPersonalProfile = createPersonalProfileReader()
 const sessions = new Map() // sessionId -> PiSession
@@ -73,9 +75,12 @@ let activeSessionForIpc = null
 
 const ipcServer = net.createServer((socket) => {
   let authed = false
+  let socketSession = null
   let buf = ''
   const controllers = new Map()
   socket.setEncoding('utf8')
+  socket.on('close', () => { for (const ac of controllers.values()) ac.abort() })
+  socket.on('error', () => {})
   socket.on('data', (chunk) => {
     buf += chunk
     let i
@@ -96,6 +101,7 @@ const ipcServer = net.createServer((socket) => {
       if (m.method === 'hello') {
         if (m.params?.token === ipcToken) {
           authed = true
+          socketSession = sessions.get(m.params.sessionId) || null
           reply({ ok: true })
         } else {
           fail(new Error('invalid ipc token'))
@@ -111,7 +117,7 @@ const ipcServer = net.createServer((socket) => {
       const ac = new AbortController()
       controllers.set(id, ac)
       Promise.resolve().then(async () => {
-        const sid = m.params?.sessionId || activeSessionForIpc || ''
+        const sid = socketSession?.id || activeSessionForIpc || ''
         if (m.method === 'context.get') {
           const instructions = buildAlcoveInstructions({
             soul,
@@ -139,6 +145,15 @@ const ipcServer = net.createServer((socket) => {
             questions: m.params.questions
           }, ac.signal)
           return { answers }
+        }
+        if (m.method === 'mcp.list') {
+          if (!socketSession) throw new Error('MCP session unavailable')
+          return socketSession.mcp.list()
+        }
+        if (m.method === 'mcp.call') {
+          if (!socketSession?.running) throw new Error('MCP requires an active session')
+          return socketSession.mcp.call(m.params.toolName, m.params.args || {},
+            AbortSignal.any([ac.signal, socketSession.mcpAbort.signal]))
         }
         if (m.method === 'oriel.call') {
           if (!oriel) throw new Error('Browser unavailable')
@@ -189,6 +204,14 @@ class PiSession {
     this.turnError = null
     this.aborted = false
     this.compactionId = null
+    this.provider = defaultProvider
+    this.model = defaultModel
+    this.mcpAbort = new AbortController()
+    this.mcp = new McpClient(mcpConfig, {
+      namesFile: path.join(stateRoot, 'mcp-tool-names.json'),
+      reservedNames: ['read', 'write', 'edit', 'bash', 'powershell', 'grep', 'find', 'ls', 'ask_user_question', 'tool_search', 'codemode', ...(oriel ? BROWSER_TOOL_DEFS.map(d => d.name) : [])],
+      sample: createMcpSampler(() => ({ providerId: this.provider, modelId: this.model }))
+    })
   }
 
   emitDurable (type, data) {
@@ -232,8 +255,8 @@ class PiSession {
       '--no-extensions',
       '--no-mcp',
       '-e', extensionPath,
-      '--provider', defaultProvider,
-      '--model', defaultModel,
+      '--provider', this.provider,
+      '--model', this.model,
       '--session', this.sessionFile
     ]
     if (defaultEffort) {
@@ -261,8 +284,9 @@ class PiSession {
       ALCOVE_PI_IPC: ipcPath,
       ALCOVE_PI_IPC_TOKEN: ipcToken,
       ALCOVE_PI_HAS_ORIEL: oriel ? '1' : '0',
-      ALCOVE_PI_INIT_PROVIDER: defaultProvider,
-      ALCOVE_PI_INIT_MODEL: defaultModel
+      ALCOVE_PI_INIT_PROVIDER: this.provider,
+      ALCOVE_PI_INIT_MODEL: this.model,
+      ALCOVE_PI_SESSION_ID: this.id
     }
 
     const launch = resolveLaunch(piBin)
@@ -292,6 +316,7 @@ class PiSession {
       process.stderr.write(`[pi:${this.id}] ${d}`)
     })
     proc.on('close', (code) => {
+      this.mcpAbort.abort()
       for (const p of this.pendingRpc.values()) {
         p.reject(new Error(`pi exited (${code})`))
       }
@@ -417,7 +442,7 @@ class PiSession {
             toolCallId: rec.toolCallId,
             toolName: rec.toolName,
             isError: Boolean(rec.isError),
-            content: [{ type: 'text', text }]
+            content: Array.isArray(rec.result?.content) ? rec.result.content.filter(b => b.type === 'text' || b.type === 'image') : [{ type: 'text', text }]
           }
         })
         break
@@ -476,6 +501,7 @@ class PiSession {
     this.step = 0
     this.turnError = null
     this.aborted = false
+    this.mcpAbort = new AbortController()
     this.setStatus('running')
     try {
       const res = await this.rpc('prompt', { message: withSkillInvocations(text, this.cwd) })
@@ -494,6 +520,7 @@ class PiSession {
   async cancel () {
     if (!this.running || !this.proc) return false
     this.aborted = true
+    this.mcpAbort.abort()
     try { await this.rpc('clear_queue', {}) } catch {}
     try { await this.rpc('abort', {}) } catch {}
     return true
@@ -504,7 +531,14 @@ class PiSession {
     return new Promise((resolve) => this.waiters.push(resolve))
   }
 
-  close () {
+  async close () {
+    this.mcpAbort.abort()
+    await this.mcp.close()
+    this.stopProcess()
+  }
+
+  stopProcess () {
+    this.mcpAbort.abort()
     if (!this.proc) return
     try { this.proc.stdin.end() } catch {}
     try { this.proc.kill('SIGTERM') } catch {}
@@ -548,7 +582,7 @@ const sdk = createSdkServer({
           s = new PiSession(sid, dir, sdk)
           sessions.set(sid, s)
         } else if (s.cwd !== dir) {
-          s.close()
+          s.stopProcess()
           s.cwd = dir
         }
         return { cwd: s.cwd }
@@ -583,7 +617,7 @@ const sdk = createSdkServer({
 })
 
 async function cleanupAll () {
-  for (const s of sessions.values()) s.close()
+  await Promise.all([...sessions.values()].map(s => s.close()))
   sessions.clear()
   try { ipcServer.close() } catch {}
   if (process.platform !== 'win32') {

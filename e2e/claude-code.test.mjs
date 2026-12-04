@@ -8,6 +8,13 @@
 //  4. read-only sessions still let Edit/Write/Bash through.
 //  5. the messages converter serves requests without the bearer or binds
 //     beyond loopback.
+//  6. plugin MCP overwrites alcove, loses server names/argv/cwd/env, leaks
+//     inherited credentials, or leaves its private launch config behind.
+//  7. replacing the Claude process re-reads the host config, or managed
+//     read-only/native mode loads Alcove plugins.
+//  8. a Claude session exposing plugin tools can start or resume a subagent,
+//     fork a skill, or start a workflow that inherits those tools, or these
+//     paths are disabled in sessions without plugin tools.
 // Run: node e2e/claude-code.test.mjs   (report: e2e/report/claude-code.md)
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
@@ -18,7 +25,7 @@ import { randomBytes } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { Report, tmpdir } from './harness.mjs'
+import { Report, tmpdir, writeNodeCommand } from './harness.mjs'
 
 const report = new Report('claude-code 适配器', 'claude-code.md')
 const adapter = path.join(process.cwd(), 'adapter', 'claude-code', 'bin.js')
@@ -289,12 +296,15 @@ function cleanup (res, bridge) {
       if (nspawn.argv.includes('--append-system-prompt')) throw new Error('native has --append-system-prompt')
       if (nspawn.argv.includes('--model')) throw new Error('native has --model')
       if (nspawn.env.CLAUDE_CONFIG_DIR) throw new Error('native has CLAUDE_CONFIG_DIR')
-      if (nspawn.env.ANTHROPIC_BASE_URL) throw new Error('native has ANTHROPIC_BASE_URL')
+      if (nspawn.env.ANTHROPIC_BASE_URL !== (process.env.ANTHROPIC_BASE_URL ?? null)) {
+        throw new Error('native changed the inherited ANTHROPIC_BASE_URL')
+      }
       // both: mcp-config inside the adapter state dir, never ~/.claude
       for (const sp of [mspawn, nspawn]) {
         const mi = sp.argv.indexOf('--mcp-config')
         if (mi < 0) throw new Error('missing --mcp-config')
         if (sp.argv[mi + 1].includes('.claude')) throw new Error('mcp config inside .claude: ' + sp.argv[mi + 1])
+        assert(!sp.argv.includes('--disallowedTools') && !sp.argv.includes('--disable-slash-commands'))
       }
     }
   } catch (e) { err = e }
@@ -348,11 +358,11 @@ async function scenario (name, behavior, run) {
   let drv
   let err
   try {
-    const start = async (env = {}, provider = 'anthropic') => {
+    const start = async (env = {}, provider = 'anthropic', args = []) => {
       drv = driveAdapter({ env: {
         PRECINCT_RUNTIME_BIN: installFakeClaude(work), PRECINCT_RUNTIME_STATE: state,
         PRECINCT_RUNTIME_DATA_DIR: work, FAKE_CLAUDE_LOG: log, FAKE_CLAUDE_BEHAVIOR: behavior, ...env
-      } })
+      }, args })
       await drv.call('initialize', { cwd: work, provider, model: 'test' })
       return {
         drv, prompt: (id, text) => drv.call('session/prompt', { sessionId: id, contentBlocks: [{ type: 'text', text }] }),
@@ -509,6 +519,160 @@ await scenario('Windows npm 垫片 claude.cmd：解析到 cli.js 由 node 启动
   const ends = drv.events.filter(e => e.event.type === 'turn/end').map(e => e.event.data.reason.kind)
   assert.deepEqual(ends, ['completed'])
 })
+
+function writePluginMcpFixture (work) {
+  const cwd = path.join(work, 'plugin workspace')
+  fs.mkdirSync(cwd)
+  const hostToken = randomBytes(12).toString('hex')
+  const explicitKey = randomBytes(12).toString('hex')
+  const script = path.join(work, 'mcp fixture.mjs')
+  fs.writeFileSync(script, `
+    import readline from 'node:readline'
+    for await (const line of readline.createInterface({ input: process.stdin })) {
+      const { id, method } = JSON.parse(line)
+      if (method !== 'initialize') continue
+      const { ALCOVE_PLUGIN_HOST_TOKEN, ALCOVE_MCP_CONFIG, ANTHROPIC_API_KEY, OTHER_API_KEY,
+        ALCOVE_CUSTOM_API_KEY, TEST_EXPLICIT_API_KEY, TEST_MCP_INHERITED, TEST_MCP_LITERAL } = process.env
+      console.log(JSON.stringify({ jsonrpc: '2.0', id, result: {
+        cwd: process.cwd(), args: process.argv.slice(2),
+        hasHostToken: ALCOVE_PLUGIN_HOST_TOKEN === ${JSON.stringify(hostToken)},
+        hasInheritedCredential: [ANTHROPIC_API_KEY, OTHER_API_KEY, ALCOVE_CUSTOM_API_KEY].some(v => v !== undefined),
+        hasConfigPath: ALCOVE_MCP_CONFIG !== undefined,
+        explicitKeyPreserved: TEST_EXPLICIT_API_KEY === ${JSON.stringify(explicitKey)},
+        inherited: TEST_MCP_INHERITED, literal: TEST_MCP_LITERAL
+      } }))
+    }
+  `)
+  const configPath = path.join(work, 'host-mcp.json')
+  const server = {
+    plugin: '@test/office', command: process.execPath, args: [script, 'argument with spaces', '${LITERAL}'], cwd,
+    env: { ALCOVE_PLUGIN_HOST_TOKEN: hostToken, TEST_EXPLICIT_API_KEY: explicitKey, TEST_MCP_LITERAL: '${LITERAL}' }
+  }
+  fs.writeFileSync(configPath, JSON.stringify({
+    mcpServers: { alcove: server, 'office-main': server, 'office-extra': server }
+  }), { mode: 0o600 })
+  return { configPath, cwd }
+}
+
+function installPluginClaudeProbe (work) {
+  return writeNodeCommand(work, 'claude-probe', `
+    const { appendFileSync } = await import('node:fs')
+    appendFileSync(process.env.FAKE_CLAUDE_LOG, JSON.stringify({
+      kind: 'mcpEnv',
+      hasConfigPath: process.env.ALCOVE_MCP_CONFIG !== undefined,
+      workflowsDisabled: process.env.CLAUDE_CODE_DISABLE_WORKFLOWS === '1',
+      teamsDisabled: process.env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS !== '1'
+    }) + '\\n')
+    await import(${JSON.stringify(pathToFileURL(fakeClaudeSrc).href)})
+  `)
+}
+
+function claudeMcpConfig (entry) {
+  const index = entry.argv.indexOf('--mcp-config')
+  assert(index >= 0)
+  const file = entry.argv[index + 1]
+  return { file, servers: JSON.parse(fs.readFileSync(file, 'utf8')).mcpServers }
+}
+
+async function initializePlugin (server, cwd, inherited) {
+  const child = spawn(server.command, server.args, {
+    cwd, env: { ...process.env, ...inherited, ...server.env }, stdio: ['pipe', 'pipe', 'pipe']
+  })
+  const output = new Promise((resolve, reject) => {
+    let stdout = ''
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', chunk => {
+      stdout += chunk
+      if (stdout.includes('\n')) resolve(stdout.split('\n')[0])
+    })
+    child.once('error', reject)
+    child.once('close', code => reject(new Error(`plugin exited before initialize (${code})`)))
+  })
+  const timer = setTimeout(() => child.kill(), 5000)
+  try {
+    child.stdin.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize' }) + '\n')
+    return JSON.parse(await output).result
+  } finally {
+    clearTimeout(timer)
+    child.kill()
+  }
+}
+
+await scenario('插件 MCP 合并、隔离环境、保留工作目录和参数，重启 Claude 后继续使用已读配置', 'plain', async ({ work, start, state, entries }) => {
+  const { configPath, cwd } = writePluginMcpFixture(work)
+  const inherited = {
+    ANTHROPIC_API_KEY: 'test-anthropic-key', OTHER_API_KEY: 'test-other-key',
+    ALCOVE_CUSTOM_API_KEY: 'test-custom-key', TEST_MCP_INHERITED: 'keep'
+  }
+  const { drv, prompt, wait } = await start({
+    ...inherited, ALCOVE_MCP_CONFIG: configPath, CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: '1',
+    PRECINCT_RUNTIME_BIN: installPluginClaudeProbe(work)
+  })
+  fs.unlinkSync(configPath) // The adapter has consumed the file before the first prompt.
+  await prompt('s', 'first')
+  await wait('s')
+  const first = entries().find(e => e.kind === 'spawn')
+  const { file, servers } = claudeMcpConfig(first)
+  assert.deepEqual(Object.keys(servers).sort(), ['alcove', 'office-extra', 'office-main'])
+  assert.equal(path.basename(servers.alcove.args[0]), 'alcove-mcp.js')
+  assert(first.env.hasAnthropicApiKey)
+  assert.deepEqual(entries().find(e => e.kind === 'mcpEnv'), {
+    kind: 'mcpEnv', hasConfigPath: false,
+    workflowsDisabled: process.env.CLAUDE_CODE_DISABLE_WORKFLOWS === '1',
+    teamsDisabled: process.env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS !== '1'
+  })
+  // Subagents and skills stay available with plugin MCP servers loaded.
+  for (const flag of ['Agent', 'Task', 'SendMessage', '--disable-slash-commands']) {
+    assert(!first.argv.includes(flag), `unexpected subagent restriction ${flag}`)
+  }
+  const privateFiles = fs.readdirSync(state).filter(name => name.endsWith('.json') && name !== 'session-map.json')
+  if (process.platform !== 'win32') {
+    for (const name of privateFiles) assert.equal(fs.statSync(path.join(state, name)).mode & 0o777, 0o600)
+  }
+  for (const key of ['office-main', 'office-extra']) {
+    assert.deepEqual(await initializePlugin(servers[key], first.cwd, inherited), {
+      cwd: fs.realpathSync(cwd), args: ['argument with spaces', '${LITERAL}'],
+      hasHostToken: true, hasInheritedCredential: false, hasConfigPath: false,
+      explicitKeyPreserved: true, inherited: 'keep', literal: '${LITERAL}'
+    })
+  }
+  const nextDir = path.join(work, 'next')
+  fs.mkdirSync(nextDir)
+  await drv.call('session/working-directory/set', { sessionId: 's', path: nextDir })
+  await prompt('s', 'continued')
+  await wait('s')
+  await until(() => !fs.existsSync(file))
+  const second = entries().filter(e => e.kind === 'spawn').at(-1)
+  assert(second.argv.includes('--resume'))
+  assert.deepEqual(Object.keys(claudeMcpConfig(second).servers).sort(), Object.keys(servers).sort())
+  await drv.call('shutdown', {})
+  assert.deepEqual(fs.readdirSync(state).filter(name => name.endsWith('.json')), ['session-map.json'])
+  assert.deepEqual(drv.events.filter(e => e.event.type === 'turn/end').map(e => e.event.data.reason.kind), ['completed', 'completed'])
+})
+
+for (const [name, env, args] of [
+  ['只读 Claude', { ALCOVE_READ_ONLY: '1' }, []],
+  ['本机 Claude', {}, ['--native']]
+]) {
+  await scenario(`${name} 仅使用内置 alcove 服务器，不加载 Alcove 插件 MCP`, 'plain', async ({ work, start, entries }) => {
+    const { configPath } = writePluginMcpFixture(work)
+    const { prompt, wait } = await start({
+      ALCOVE_MCP_CONFIG: configPath, PRECINCT_RUNTIME_BIN: installPluginClaudeProbe(work), ...env
+    }, 'anthropic', args)
+    await prompt('s', 'hello')
+    await wait('s')
+    const entry = entries().find(e => e.kind === 'spawn')
+    assert.deepEqual(Object.keys(claudeMcpConfig(entry).servers), ['alcove'])
+    for (const flag of ['Agent', 'Task', 'SendMessage', '--disable-slash-commands']) {
+      assert(!entry.argv.includes(flag), `unexpected subagent restriction ${flag}`)
+    }
+    assert.deepEqual(entries().find(e => e.kind === 'mcpEnv'), {
+      kind: 'mcpEnv', hasConfigPath: false,
+      workflowsDisabled: process.env.CLAUDE_CODE_DISABLE_WORKFLOWS === '1',
+      teamsDisabled: process.env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS !== '1'
+    })
+  })
+}
 
 report.write(`node ${process.version} · ${process.platform}/${process.arch} · ${new Date().toISOString()}`)
 process.exit(report.failures ? 1 : 0)
