@@ -4,6 +4,8 @@ import { checkShellApprovalReason, isInsideWorkspace } from '../common/policy.js
 import { ASK_USER_QUESTION_SCHEMA } from '../common/context.js'
 import { BROWSER_TOOL_DEFS } from '../common/oriel.js'
 
+const sessionId = process.env.ALCOVE_PI_SESSION_ID
+delete process.env.ALCOVE_PI_SESSION_ID
 const ipcEndpoint = process.env.ALCOVE_PI_IPC
 const ipcToken = process.env.ALCOVE_PI_IPC_TOKEN
 const hasOriel = process.env.ALCOVE_PI_HAS_ORIEL === '1'
@@ -52,6 +54,7 @@ function createIpcClient () {
     socket.once('error', () => { failAll(); resolve(null) })
 
     const call = (method, params, signal) => {
+      if (signal?.aborted) return Promise.reject(new Error('Aborted'))
       if (closed) return Promise.reject(new Error('alcove pi ipc closed'))
       const id = ++nextId
       return new Promise((res, rej) => {
@@ -71,7 +74,7 @@ function createIpcClient () {
 
     socket.once('connect', async () => {
       try {
-        await call('hello', { token: ipcToken })
+        await call('hello', { token: ipcToken, sessionId })
         resolve({ call })
       } catch {
         socket.destroy()
@@ -180,6 +183,33 @@ function configureProviders (pi) {
 export default async function alcovePiExtension (pi) {
   configureProviders(pi)
   const ipc = await createIpcClient()
+
+  // The IPC endpoint/token have already been removed from the environment, so
+  // subprocesses cannot inherit this session's plugin channel.
+  let pluginNames = new Set()
+  async function refreshMcp (activate = false) {
+    if (!ipc || !sessionId) return
+    const defs = await ipc.call('mcp.list', {})
+    const previous = pluginNames
+    pluginNames = new Set(defs.map(d => d.name))
+    for (const def of defs) {
+      pi.registerTool({
+        name: def.name, label: def.name, description: def.description,
+        parameters: def.inputSchema,
+        async execute (_id, args, signal) {
+          const result = await ipc.call('mcp.call', { toolName: def.name, args }, signal)
+          return { content: result.content, details: { alcoveMcpError: result.isError } }
+        }
+      })
+    }
+    if (activate) pi.setActiveTools([...pi.getActiveTools().filter(n => !previous.has(n)), ...pluginNames])
+  }
+  pi.on('tool_result', event => {
+    if (pluginNames.has(event.toolName) && event.details?.alcoveMcpError) return { isError: true }
+  })
+  await refreshMcp()
+  pi.on('before_agent_start', () => refreshMcp(true))
+  pi.on('turn_start', () => refreshMcp(true))
 
   pi.on('before_agent_start', async (event) => {
     if (!ipc) return

@@ -1,6 +1,6 @@
 # claude-code
 
-node v24.22.3 · linux/x64 · 2026-12-03T19:47:03.933Z
+node v24.22.1 · darwin/arm64 · 2026-12-04T11:34:39.778Z
 
 | 步骤 | 结果 | 说明 |
 | --- | --- | --- |
@@ -16,3 +16,6 @@ node v24.22.3 · linux/x64 · 2026-12-03T19:47:03.933Z
 | 连续两轮使用当前 assistant 用量，多内容块只记一次 | PASS |  |
 | 自定义 Anthropic 请求保留消息与请求头，凭据轮换和回落均在同一进程生效 | PASS |  |
 | Windows npm 垫片 claude.cmd：解析到 cli.js 由 node 启动，参数原样传入 | PASS |  |
+| 插件 MCP 合并、隔离环境、保留工作目录和参数，重启 Claude 后继续使用已读配置 | PASS |  |
+| 只读 Claude 仅使用内置 alcove 服务器，不加载 Alcove 插件 MCP | PASS |  |
+| 本机 Claude 仅使用内置 alcove 服务器，不加载 Alcove 插件 MCP | PASS |  |

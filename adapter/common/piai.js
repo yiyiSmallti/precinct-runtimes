@@ -214,6 +214,14 @@ export async function createPiAiRegistry () {
         }
       }
     }
+    // Match the managed runtimes' provider endpoint overrides for sampling too.
+    const envBase = providerId === 'openai' ? process.env.OPENAI_BASE_URL
+      : providerId === 'anthropic' ? process.env.ANTHROPIC_BASE_URL : undefined
+    if (envBase) {
+      let baseUrl = envBase.replace(/\/+$/, '')
+      if (model.api === 'anthropic-messages') baseUrl = baseUrl.replace(/\/v1$/, '')
+      model = { ...model, baseUrl }
+    }
     return model
   }
 
