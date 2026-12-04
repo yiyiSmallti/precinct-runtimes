@@ -3,7 +3,7 @@
 node v24.22.1 · darwin/arm64
 
 Real pi/codex, local fake model HTTP server, real stdio MCP fixture.
-Evidence directory: /private/tmp/alcove-mcp-e2e-CkbFj2
+Evidence directory: /var/folders/gn/wvr5dzpd4hs7hl3v5gh9mcj00000gn/T/alcove-mcp-e2e-XrDSd7
 Run: node e2e/mcp.test.mjs
 
 | 步骤 | 结果 | 说明 |
@@ -13,6 +13,7 @@ Run: node e2e/mcp.test.mjs
 | pi: images reach model and isError remains failure | PASS |  |
 | pi: list_changed refreshes catalogue | PASS |  |
 | pi: cancellation reaches MCP and aborts sampling HTTP | PASS |  |
+| pi: a cancelled call that keeps running cannot sample for the next caller | PASS |  |
 | pi: overlapping sessions keep sampling and cancellation isolated | PASS |  |
 | pi: a crashed server fails its tool, other servers still run | PASS |  |
 | pi: shutdown kills servers and descendants | PASS |  |
@@ -30,6 +31,7 @@ Run: node e2e/mcp.test.mjs
 | codex: images reach model and isError remains failure | PASS |  |
 | codex: list_changed refreshes catalogue (new declarations at next session) | PASS |  |
 | codex: cancellation reaches MCP and aborts sampling HTTP | PASS |  |
+| codex: a cancelled call that keeps running cannot sample for the next caller | PASS |  |
 | codex: overlapping sessions keep sampling and cancellation isolated | PASS |  |
 | codex: a crashed server fails its tool, other servers still run | PASS |  |
 | codex: shutdown kills servers and descendants | PASS |  |

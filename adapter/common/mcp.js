@@ -34,6 +34,8 @@ export function mcpServerEnv (extra = {}) {
 }
 
 const aborted = () => Object.assign(new Error('MCP call aborted'), { name: 'AbortError' })
+// How long a cancelled tools/call may keep running before its connection is retired.
+const CANCEL_GRACE = 2000
 async function killTree (proc) {
   if (!proc?.pid) return
   if (process.platform === 'win32') {
@@ -77,20 +79,35 @@ class Server {
     log(this.key, 'server disconnected; skipped')
   }
 
+  // Drop this connection; the next listing or call starts a fresh server.
+  retire () {
+    const proc = this.proc
+    this.fail()
+    void killTree(proc)
+    this.retired = true
+  }
+
   async start () {
+    if (this.dead && this.retired && !this.shutdown) {
+      Object.assign(this, { dead: false, retired: false, starting: null, proc: null, dirty: true, tools: [] })
+    }
     if (this.starting) return this.starting
     this.starting = (async () => {
-      this.proc = spawn(this.spec.command, this.spec.args || [], {
+      const proc = spawn(this.spec.command, this.spec.args || [], {
         cwd: this.spec.cwd, env: mcpServerEnv(this.spec.env),
         stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32'
       })
-      this.proc.on('error', () => this.fail())
-      this.proc.on('exit', () => this.fail())
-      this.proc.stdin.on('error', () => this.fail())
+      this.proc = proc
+      // Events from a retired connection must not touch its replacement.
+      const fail = () => { if (this.proc === proc) this.fail() }
+      proc.on('error', fail)
+      proc.on('exit', fail)
+      proc.stdin.on('error', fail)
       // Server stderr can contain credentials. Report lifecycle failures ourselves.
-      this.proc.stderr.resume()
-      const lines = createInterface({ input: this.proc.stdout })
+      proc.stderr.resume()
+      const lines = createInterface({ input: proc.stdout })
       lines.on('line', line => {
+        if (this.proc !== proc) return
         let m
         try { m = JSON.parse(line) } catch { log(this.key, 'invalid JSON frame ignored'); return }
         if (m.method) {
@@ -112,6 +129,32 @@ class Server {
       this.send({ method: 'notifications/initialized' })
     })()
     return this.starting
+  }
+
+  // Send a request whose pending entry lives until the server answers or the
+  // connection ends, independent of caller-side cancellation.
+  issue (method, params) {
+    if (this.dead) return { done: Promise.reject(new Error('MCP server unavailable')) }
+    const id = ++this.nextId
+    const done = new Promise((resolve, reject) => this.pending.set(id, { resolve, reject }))
+    this.send({ id, method, params })
+    return { id, done }
+  }
+
+  // Cancellation is only a request: wait for the server to answer the call,
+  // and retire the connection if it does not within the grace period.
+  async drain (id, done) {
+    this.send({ method: 'notifications/cancelled', params: { requestId: id, reason: 'Session cancelled' } })
+    let timer
+    const ended = await Promise.race([
+      done.then(() => true, () => true),
+      new Promise(resolve => { timer = setTimeout(() => resolve(false), CANCEL_GRACE) })
+    ])
+    clearTimeout(timer)
+    if (!ended) {
+      log(this.key, 'cancelled call did not finish; restarting server')
+      this.retire()
+    }
   }
 
   request (method, params, signal, timeout = 10000) {
@@ -156,7 +199,7 @@ class Server {
   }
 
   async list () {
-    if (this.dead) return []
+    if (this.dead && !this.retired) return []
     try {
       await this.start()
       if (!this.dirty) return this.tools
@@ -183,23 +226,40 @@ class Server {
   call (name, args, signal) {
     // MCP 2025-06-18 has no portable parent request id for sampling. Serialize
     // calls per server so a sampling request has exactly one owning call.
+    let drained = Promise.resolve()
     const run = this.queue.then(async () => {
       if (signal?.aborted) throw aborted()
+      if (this.dead && this.retired) await this.start()
       const ac = new AbortController()
       const cancel = () => ac.abort()
       signal?.addEventListener('abort', cancel, { once: true })
       this.active = ac
-      try { return await this.request('tools/call', { name, arguments: args }, ac.signal, 0) } finally {
+      const { id, done } = this.issue('tools/call', { name, arguments: args })
+      done.catch(() => {})
+      try {
+        if (ac.signal.aborted) throw aborted()
+        return await new Promise((resolve, reject) => {
+          ac.signal.addEventListener('abort', () => reject(aborted()), { once: true })
+          done.then(resolve, reject)
+        })
+      } catch (err) {
+        if (ac.signal.aborted && id !== undefined) drained = this.drain(id, done)
+        throw err
+      } finally {
         ac.abort()
-        this.active = null
         signal?.removeEventListener('abort', cancel)
+        // Until a cancelled call has really ended, it keeps ownership: its
+        // aborted signal makes late sampling fail instead of reaching the next caller.
+        void drained.then(() => { if (this.active === ac) this.active = null })
       }
     })
-    this.queue = run.catch(() => {})
+    // Later calls wait for a cancelled call to drain, not just to reject.
+    this.queue = run.catch(() => {}).then(() => drained)
     return run
   }
 
   async close () {
+    this.shutdown = true
     this.fail()
     await killTree(this.proc)
   }

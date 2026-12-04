@@ -217,7 +217,7 @@ for (const runtime of ['pi', 'codex']) {
     const logs = records(d.log)
     const starts = logs.filter(x => x.event === 'start')
     assert.equal(starts.length, 2)
-    assert(starts.every(x => x.clean && x.cwd === d.dir && x.explicit === 'explicit-test' && x.workspace === 'test-workspace'))
+    assert(starts.every(x => x.clean && x.cwd === fs.realpathSync(d.dir) && x.explicit === 'explicit-test' && x.workspace === 'test-workspace'))
     const init = logs.find(x => x.method === 'initialize')
     assert.equal(init.params.protocolVersion, '2025-06-18')
     assert.deepEqual(init.params.capabilities, { sampling: {} })
@@ -276,6 +276,8 @@ for (const runtime of ['pi', 'codex']) {
     }
   })
   await step(`${runtime}: cancellation reaches MCP and aborts sampling HTTP`, async () => {
+    const firstStarts = () => records(d.log).filter(x => x.event === 'start' && x.key === 'first').length
+    const startsBefore = firstStarts()
     await d.call('session/prompt', { sessionId: 's1', contentBlocks: [{ type: 'text', text: 'RUN_TOOL:slow_tool' }] })
     await waitFor(() => records(d.log).some(x => x.method === 'tools/call' && x.params.name === 'slow_tool'))
     assert.equal((await d.cancel()).cancelled, true)
@@ -286,6 +288,20 @@ for (const runtime of ['pi', 'codex']) {
     assert.equal((await d.cancel()).cancelled, true)
     await d.call('session/wait', { sessionId: 's1' })
     await waitFor(() => samplingSockets.size === 0)
+    // slow_tool never answers after cancellation, so its server was restarted.
+    assert.equal(firstStarts(), startsBefore + 1)
+  })
+  await step(`${runtime}: a cancelled call that keeps running cannot sample for the next caller`, async () => {
+    const before = seen.length
+    await d.call('session/prompt', { sessionId: 's1', contentBlocks: [{ type: 'text', text: 'RUN_TOOL:late_sample' }] })
+    await waitFor(() => records(d.log).some(x => x.method === 'tools/call' && x.params.name === 'late_sample'))
+    assert.equal((await d.cancel()).cancelled, true)
+    await d.call('session/wait', { sessionId: 's1' })
+    await d.prompt('sampling_tool')
+    await waitFor(() => records(d.log).some(x => x.id === 'late-sampling' && !x.method))
+    assert.equal(records(d.log).find(x => x.id === 'late-sampling' && !x.method).error?.code, -32600)
+    assert(!seen.slice(before).some(x => JSON.stringify(x.messages).includes('SAMPLE_LATE')), 'late sampling reached the model')
+    assert(d.events.findLast(x => x.event.type === 'tool/result')?.event.data.message.content.some(b => b.text.includes('sample answer')))
   })
   await step(`${runtime}: overlapping sessions keep sampling and cancellation isolated`, async () => {
     await d.call('session/prompt', { sessionId: 's1', contentBlocks: [{ type: 'text', text: 'RUN_TOOL:sample_slow' }] })

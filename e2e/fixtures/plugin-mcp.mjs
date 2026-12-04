@@ -10,6 +10,7 @@ let changed = Boolean(process.env.MCP_TEST_CATALOG && existsSync(process.env.MCP
 let sampleId = 1000
 const samples = new Map()
 const slow = new Map()
+const late = new Set()
 log({ event: 'start', pid: process.pid, cwd: process.cwd(), key: process.env.MCP_TEST_KEY,
   clean: !process.env.OPENAI_API_KEY && !process.env.ALCOVE_CUSTOM_API_KEY && !process.env.ALCOVE_CUSTOM_BASE_URL && !process.env.ALCOVE_MCP_CONFIG && !process.env.Mixed_Api_Key && !process.env.alcove_custom_private,
   explicit: process.env.EXPLICIT_API_KEY, workspace: process.env.ALCOVE_WORKSPACE_ID })
@@ -26,7 +27,7 @@ lines.on('line', async line => {
     send({ id: 'idle-sampling', method: 'sampling/createMessage', params: { maxTokens: 3, messages: [] } })
   } else if (m.method === 'tools/list') {
     const tools = m.params?.cursor
-      ? [tool('sampling_tool'), tool('sample_one'), tool('image_tool'), tool('slow_tool'), tool('error_tool'), tool('change_tools'), tool('sample_slow'), tool('crash_tool'), tool('x'.repeat(80)), tool('x'.repeat(79) + 'y'), ...(changed ? [tool('added_tool')] : [tool('removed_tool')])]
+      ? [tool('sampling_tool'), tool('sample_one'), tool('image_tool'), tool('slow_tool'), tool('error_tool'), tool('change_tools'), tool('sample_slow'), tool('late_sample'), tool('crash_tool'), tool('x'.repeat(80)), tool('x'.repeat(79) + 'y'), ...(changed ? [tool('added_tool')] : [tool('removed_tool')])]
       : [tool('read'), ...(process.env.MCP_TEST_SKIP_READ ? [] : [tool('read_only')]), tool('write_tool', false), tool('unannotated', null)]
     send({ id: m.id, result: { tools, ...(!m.params?.cursor ? { nextCursor: 'page-2' } : {}) } })
   } else if (m.method === 'tools/call') {
@@ -43,6 +44,8 @@ lines.on('line', async line => {
       } })
     } else if (name === 'slow_tool') {
       slow.set(m.id, setTimeout(() => { send({ id: m.id, result: text('too late') }); slow.delete(m.id) }, 60000))
+    } else if (name === 'late_sample') {
+      late.add(m.id)
     } else if (name === 'crash_tool') process.exit(1)
     else if (name === 'image_tool') send({ id: m.id, result: { content: [
       { type: 'text', text: 'image caption' },
@@ -58,6 +61,13 @@ lines.on('line', async line => {
   } else if (m.method === 'notifications/cancelled') {
     clearTimeout(slow.get(m.params.requestId))
     slow.delete(m.params.requestId)
+    if (late.delete(m.params.requestId)) {
+      // Keep working after cancellation, then ask for sampling as a slow server would.
+      setTimeout(() => {
+        samples.set('late-sampling', m.params.requestId)
+        send({ id: 'late-sampling', method: 'sampling/createMessage', params: { maxTokens: 5, messages: [{ role: 'user', content: { type: 'text', text: 'SAMPLE_LATE' } }] } })
+      }, 300)
+    }
   } else if (samples.has(m.id)) {
     send({ id: samples.get(m.id), result: text(m.error ? { samplingError: m.error } : m.result) })
     samples.delete(m.id)
