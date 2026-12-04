@@ -1,0 +1,34 @@
+name: Sidecar tests
+
+on:
+  pull_request:
+    paths:
+      - '**.go'
+      - 'go.mod'
+      - 'go.sum'
+      - 'providers.json'
+      - 'releases.json'
+      - '.github/workflows/test.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: runtimes
+      - uses: actions/checkout@v4
+        with:
+          repository: yiyiSmallti/precinct-dovetail
+          ref: ab5acf19b7472921815eae4a52e27a2c17e53789
+          path: precinct-dovetail-runtimes
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: runtimes/go.mod
+          cache-dependency-path: runtimes/go.sum
+      - name: Run sidecar tests
+        working-directory: runtimes
+        run: go test ./...
