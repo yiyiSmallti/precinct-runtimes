@@ -30,7 +30,7 @@ lines.on('line', async line => {
   } else if (m.method === 'tools/list') {
     const tools = m.params?.cursor
       ? [tool('sampling_tool'), tool('sample_one'), tool('image_tool'), tool('slow_tool'), tool('error_tool'), tool('change_tools'), tool('sample_slow'), tool('late_sample'), tool('crash_tool'), tool('x'.repeat(80)), tool('x'.repeat(79) + 'y'), ...(changed ? [tool('added_tool')] : [tool('removed_tool')])]
-      : [tool('read'), ...(process.env.MCP_TEST_SKIP_READ ? [] : [tool('read_only')]), tool('write_tool', false), tool('unannotated', null)]
+      : [null, 7, tool('read'), ...(process.env.MCP_TEST_SKIP_READ ? [] : [tool('read_only')]), tool('write_tool', false), tool('unannotated', null)]
     send({ id: m.id, result: { tools, ...(!m.params?.cursor ? { nextCursor: 'page-2' } : {}) } })
   } else if (m.method === 'tools/call') {
     const name = m.params.name

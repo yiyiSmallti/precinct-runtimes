@@ -327,7 +327,7 @@ export class McpClient {
     for (let i = 0; i < lists.length; i++) {
       const server = this.servers[i]
       for (const tool of lists[i]) {
-        if (typeof tool.name !== 'string' || !tool.name || (this.readOnly && tool.annotations?.readOnlyHint !== true)) continue
+        if (!tool || typeof tool !== 'object' || typeof tool.name !== 'string' || !tool.name || (this.readOnly && tool.annotations?.readOnlyHint !== true)) continue
         const identity = JSON.stringify([server.key, tool.name])
         let name = this.names.get(identity)
         if (!name) {

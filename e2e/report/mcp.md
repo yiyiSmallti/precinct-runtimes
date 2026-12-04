@@ -3,7 +3,7 @@
 node v24.22.1 · darwin/arm64
 
 Real pi/codex, local fake model HTTP server, real stdio MCP fixture.
-Evidence directory: /var/folders/gn/wvr5dzpd4hs7hl3v5gh9mcj00000gn/T/alcove-mcp-e2e-ahd5Wz
+Evidence directory: /var/folders/gn/wvr5dzpd4hs7hl3v5gh9mcj00000gn/T/alcove-mcp-e2e-0ailze
 Run: node e2e/mcp.test.mjs
 
 | 步骤 | 结果 | 说明 |
