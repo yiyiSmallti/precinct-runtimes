@@ -11,7 +11,9 @@ import {
   collectManagedCliSkills,
   createPersonalProfileReader,
   discoverPersonalSkills,
-  loadSoulOnce
+  discoverPluginSkills,
+  loadSoulOnce,
+  withSkillInvocations
 } from '../common/context.js'
 import { BROWSER_TOOL_DEFS, connectOriel } from '../common/oriel.js'
 import { createSdkServer } from '../common/sdk-server.js'
@@ -187,6 +189,8 @@ function buildDeveloperInstructions () {
     personalProfile: readPersonalProfile(),
     cliSkills: collectManagedCliSkills(),
     personalSkills: discoverPersonalSkills(),
+    // Not extraUserRoots: Codex would list disable-model-invocation skills too.
+    pluginSkills: discoverPluginSkills(),
     hasOriel: Boolean(oriel)
   })
 }
@@ -732,7 +736,7 @@ async function drainQueue (s) {
         cwd: s.cwd,
         ...(NATIVE ? {} : { model: defaultModel }),
         ...(defaultEffort ? { effort: defaultEffort } : {}),
-        input: [{ type: 'text', text: item.text, text_elements: [] }]
+        input: [{ type: 'text', text: withSkillInvocations(item.text, s.cwd), text_elements: [] }]
       })
       s.activeTurnId = startRes?.turn?.id || s.activeTurnId
       await donePromise

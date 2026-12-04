@@ -22,7 +22,9 @@ import {
   collectManagedCliSkills,
   createPersonalProfileReader,
   discoverPersonalSkills,
-  loadSoulOnce
+  discoverPluginSkills,
+  loadSoulOnce,
+  withSkillInvocations
 } from '../common/context.js'
 import { connectOriel } from '../common/oriel.js'
 import { createSdkServer } from '../common/sdk-server.js'
@@ -221,6 +223,7 @@ function buildDeveloperInstructions () {
     personalProfile: readPersonalProfile(),
     cliSkills: collectManagedCliSkills(),
     personalSkills: discoverPersonalSkills(),
+    pluginSkills: discoverPluginSkills(),
     hasOriel: Boolean(oriel)
   })
 }
@@ -545,7 +548,7 @@ async function drainQueue (s) {
       const donePromise = new Promise((resolve) => { s.turnFinish = resolve })
       s.proc.stdin.write(JSON.stringify({
         type: 'user',
-        message: { role: 'user', content: item.text }
+        message: { role: 'user', content: withSkillInvocations(item.text, s.cwd) }
       }) + '\n')
       await donePromise
     } catch (err) {

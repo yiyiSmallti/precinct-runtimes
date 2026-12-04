@@ -94,6 +94,28 @@ export function collectManagedCliSkills () {
   return out
 }
 
+// Frontmatter fields the adapters need: plain, quoted, or folded (`>-`) scalars.
+function frontmatter (raw) {
+  const fm = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(raw)
+  if (!fm) return { fields: {}, body: raw }
+  const lines = fm[1].split(/\r?\n/)
+  const fields = {}
+  for (let i = 0; i < lines.length; i++) {
+    const m = /^([A-Za-z-]+):\s*(.*)$/.exec(lines[i])
+    if (!m) continue
+    let value = m[2].trim()
+    if (/^[>|][-+]?$/.test(value)) {
+      const block = []
+      while (i + 1 < lines.length && (/^\s/.test(lines[i + 1]) || lines[i + 1] === '')) block.push(lines[++i].trim())
+      value = value[0] === '>' ? block.join(' ').replace(/\s+/g, ' ').trim() : block.join('\n').trim()
+    } else {
+      value = value.replace(/^"(.*)"$/, (_, v) => JSON.parse(`"${v}"`)).replace(/^'(.*)'$/, (_, v) => v.replaceAll("''", "'"))
+    }
+    fields[m[1]] = value
+  }
+  return { fields, body: raw.slice(fm[0].length) }
+}
+
 function scanSkillDir (dir) {
   const found = []
   let entries
@@ -102,14 +124,14 @@ function scanSkillDir (dir) {
     if (!ent.isDirectory()) continue
     const file = path.join(dir, ent.name, 'SKILL.md')
     try {
-      const raw = readFileSync(file, 'utf8').slice(0, 8192)
-      let desc = ''
-      const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(raw)
-      if (fm) {
-        const m = /^description:\s*(.+)$/m.exec(fm[1])
-        if (m) desc = m[1].trim().replace(/^["']|["']$/g, '')
-      }
-      found.push({ name: ent.name, description: desc || ent.name, path: file })
+      const { fields } = frontmatter(readFileSync(file, 'utf8').slice(0, 8192))
+      found.push({
+        name: ent.name,
+        description: fields.description || ent.name,
+        path: file,
+        // Skills marked this way run only when the user types /name (dsh's rule too).
+        modelInvocable: fields['disable-model-invocation'] !== 'true'
+      })
     } catch {}
   }
   return found
@@ -118,6 +140,54 @@ function scanSkillDir (dir) {
 export function discoverPersonalSkills () {
   if (!process.env.ALCOVE_PERSONAL_HOME) return []
   return scanSkillDir(path.join(process.env.ALCOVE_PERSONAL_HOME, 'skills'))
+}
+
+// Plugin skill folders Alcove mounts for every runtime (Charter protocols.md, alcove.skillDirs).
+export function pluginSkillDirs () {
+  return (process.env.ALCOVE_PLUGIN_SKILL_DIRS || '').split(path.delimiter).filter((d) => d && path.isAbsolute(d))
+}
+
+// Project and personal skills take precedence over plugin skills of the same name.
+function skillsByName (cwd) {
+  const dirs = cwd ? [path.join(cwd, '.agents', 'skills')] : []
+  if (process.env.ALCOVE_PERSONAL_HOME) dirs.push(path.join(process.env.ALCOVE_PERSONAL_HOME, 'skills'))
+  dirs.push(...pluginSkillDirs())
+  const byName = new Map()
+  dirs.forEach((dir, i) => {
+    for (const s of scanSkillDir(dir)) {
+      if (!byName.has(s.name)) byName.set(s.name, { ...s, plugin: i >= dirs.length - pluginSkillDirs().length })
+    }
+  })
+  return byName
+}
+
+export function discoverPluginSkills (cwd) {
+  return [...skillsByName(cwd).values()].filter((s) => s.plugin)
+}
+
+// `/name` in the user's own text loads that skill for this turn, the way dsh's tool-skill does:
+// the full instructions plus the folder its relative paths resolve against. Codex ignores
+// disable-model-invocation and pi only expands `/skill:name`, so the adapters do it themselves.
+export function withSkillInvocations (text, cwd) {
+  const byName = skillsByName(cwd)
+  const out = [text]
+  const done = new Set()
+  for (const m of text.matchAll(/(?:^|\s)\/([a-z0-9]+(?:-[a-z0-9]+)*)(?=\s|$)/g)) {
+    const skill = byName.get(m[1])
+    if (!skill || done.has(skill.name)) continue
+    done.add(skill.name)
+    let body
+    try { body = frontmatter(readFileSync(skill.path, 'utf8')).body.trim() } catch { continue }
+    out.push([
+      `<skill_content name="${skill.name}">`,
+      `Base directory for this skill: ${path.dirname(skill.path)}`,
+      'Resolve relative paths mentioned by this skill against the base directory before using them. Load referenced resources only as needed.',
+      '',
+      body,
+      '</skill_content>'
+    ].join('\n'))
+  }
+  return out.join('\n\n')
 }
 
 export function createPersonalProfileReader () {
@@ -140,7 +210,7 @@ export function createPersonalProfileReader () {
   }
 }
 
-export function buildAlcoveInstructions ({ soul, personalProfile, cliSkills, personalSkills, hasOriel }) {
+export function buildAlcoveInstructions ({ soul, personalProfile, cliSkills, personalSkills, pluginSkills, hasOriel }) {
   const parts = []
   if (soul) parts.push(soul)
   parts.push(BASELINE_PERSONAL)
@@ -155,6 +225,11 @@ export function buildAlcoveInstructions ({ soul, personalProfile, cliSkills, per
   if (personalSkills && personalSkills.length > 0) {
     parts.push('## Personal Skills (read SKILL.md when relevant)\n' +
       personalSkills.map((s) => `- **${s.name}** (${s.path}): ${s.description}`).join('\n'))
+  }
+  const listed = (pluginSkills || []).filter((s) => s.modelInvocable)
+  if (listed.length > 0) {
+    parts.push('## Plugin Skills (read SKILL.md when relevant)\n' +
+      listed.map((s) => `- **${s.name}** (${s.path}): ${s.description}`).join('\n'))
   }
   return parts.join('\n\n')
 }
