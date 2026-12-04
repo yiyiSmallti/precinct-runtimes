@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process'
 import { readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { createInterface } from 'node:readline'
 import { createPiAiRegistry } from './piai.js'
+import { resolveLaunch } from './shim.js'
 
 const log = (key, message) => process.stderr.write(`[mcp:${key}] ${message}\n`)
 let config
@@ -93,7 +94,9 @@ class Server {
     }
     if (this.starting) return this.starting
     this.starting = (async () => {
-      const proc = spawn(this.spec.command, this.spec.args || [], {
+      // npm .cmd/.bat shims cannot be spawned directly on Windows.
+      const launch = resolveLaunch(this.spec.command)
+      const proc = spawn(launch.command, [...launch.args, ...(this.spec.args || [])], {
         cwd: this.spec.cwd, env: mcpServerEnv(this.spec.env),
         stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32'
       })
@@ -110,6 +113,7 @@ class Server {
         if (this.proc !== proc) return
         let m
         try { m = JSON.parse(line) } catch { log(this.key, 'invalid JSON frame ignored'); return }
+        if (!m || typeof m !== 'object' || Array.isArray(m)) { log(this.key, 'non-object frame ignored'); return }
         if (m.method) {
           if (m.id !== undefined) void this.respond(m)
           else if (m.method === 'notifications/tools/list_changed') this.dirty = true
@@ -297,6 +301,13 @@ export class McpClient {
     this.readOnly = readOnly
     this.nameStore = nameStore(namesFile)
     this.names = this.nameStore.names
+    // A saved alias may predate a built-in tool that now owns the name (for
+    // example Oriel's browser tools). Drop it so the plugin tool gets a new alias.
+    let dropped = false
+    for (const [identity, name] of this.names) {
+      if (this.reserved.has(name)) { this.names.delete(identity); dropped = true }
+    }
+    if (dropped) this.nameStore.save()
     this.targets = new Map()
   }
 

@@ -24,6 +24,8 @@ lines.on('line', async line => {
     if (process.env.MCP_TEST_HANG) return
     send({ id: m.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: { listChanged: true } }, serverInfo: { name: 'fixture', version: '1' } } })
   } else if (m.method === 'notifications/initialized') {
+    // Valid JSON that is not a frame must be skipped, not crash the adapter.
+    process.stdout.write('null\n')
     send({ id: 'idle-sampling', method: 'sampling/createMessage', params: { maxTokens: 3, messages: [] } })
   } else if (m.method === 'tools/list') {
     const tools = m.params?.cursor

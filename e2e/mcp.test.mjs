@@ -229,6 +229,7 @@ for (const runtime of ['pi', 'codex']) {
     assert(names.every(n => n.length <= 64))
     if (runtime === 'pi') assert(names.includes('first__read'))
     assert(d.stderr().includes('[mcp:broken]'))
+    assert(d.stderr().includes('non-object frame ignored'))
     if (runtime === 'codex') {
       const config = fs.readFileSync(path.join(d.dir, 'state/config.toml'), 'utf8')
       assert(!config.includes('mcp_servers'))
