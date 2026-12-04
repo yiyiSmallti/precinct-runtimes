@@ -95,6 +95,20 @@ export function collectManagedCliSkills () {
 }
 
 // Frontmatter fields the adapters need: plain, quoted, or folded (`>-`) scalars.
+// A YAML double-quoted scalar: JSON's escapes plus \xNN, \0, \e and friends. An escape it
+// does not know stays as written rather than dropping the skill.
+function unescapeDouble (v) {
+  const named = { 0: '\0', a: '\x07', b: '\b', t: '\t', '\t': '\t', n: '\n', v: '\v', f: '\f', r: '\r', e: '\x1b', ' ': ' ', '"': '"', '/': '/', '\\': '\\', N: '\x85', _: '\xa0', L: '\u2028', P: '\u2029' }
+  return v.replace(/\\(?:x([0-9A-Fa-f]{2})|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|(.))/g, (all, x, u, U, c) => {
+    const hex = x || u || U
+    if (hex) {
+      const cp = parseInt(hex, 16)
+      return cp <= 0x10ffff ? String.fromCodePoint(cp) : all
+    }
+    return Object.hasOwn(named, c) ? named[c] : all
+  })
+}
+
 function frontmatter (raw) {
   const fm = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(raw)
   if (!fm) return { fields: {}, body: raw }
@@ -111,7 +125,7 @@ function frontmatter (raw) {
     } else {
       // A plain scalar ends at ` #` (YAML inline comment); quoted ones keep it.
       if (!/^["']/.test(value)) value = value.replace(/\s+#.*$/, '')
-      value = value.replace(/^"(.*)"$/, (_, v) => JSON.parse(`"${v}"`)).replace(/^'(.*)'$/, (_, v) => v.replaceAll("''", "'"))
+      value = value.replace(/^"(.*)"$/, (_, v) => unescapeDouble(v)).replace(/^'(.*)'$/, (_, v) => v.replaceAll("''", "'"))
     }
     fields[m[1]] = value
   }
