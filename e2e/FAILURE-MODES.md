@@ -1,12 +1,12 @@
 # Failure Modes — `precinct-runtimes` (`@precinct/pi` & `@precinct/codex`)
 
-Written before implementing `precinct-runtimes` to enumerate how plugin-contributed runtimes can fail and ensure every path is guarded and verified end-to-end.
+Run `go test ./...` for the sidecar regressions linked below. Full host checks need Alcove artifacts and pinned Pi/Codex binaries.
 
 ## 1. Sidecar Handshake, Binary Resolution & Registration
 
-1. **Missing or corrupted binary pointer (`current.json`)**: If `<数据目录>/managed-runtime/<provider>/current.json` points outside the managed folder, names a symlink/non-executable file, or references a deleted folder, the sidecar must refuse registration (`runtime.unregister`) and surface a clear status on its settings page instead of registering a broken command.
-2. **Download tampering or partial archive**: Archive downloads must stream into a `.stage-<nonce>` directory under `os.Root`, check exact SHA-256 against `releases.json`, and atomically swap `current.json` only after `Sync()`; any mismatch deletes the staging directory and keeps the prior active binary untouched.
-3. **Switching between managed install and local command (`source: "managed" | "local"`)**: When the user switches to `local` with an invalid `commandPath` (non-existent, directory, or non-executable), `syncRegistration` must call `runtime.unregister` and report the exact path error rather than silently falling back to another binary or runtime.
+1. **Missing or corrupted binary pointer (`current.json`)**. The [registration regression](../app_test.go) moves the active version directory away and checks withdrawal and the settings error. Also check `<数据目录>/managed-runtime/<provider>/current.json` for targets outside the managed folder, symlinks and non-executable files. Each invalid target must prevent registration and produce a clear settings error.
+2. **Download tampering or partial archive**. The [installation regression](../install_test.go) checks that a checksum mismatch or incomplete download preserves the active binary and pointer and cleans up staging. Verify the pin in `releases.json` and that the `.stage-<nonce>` directory is held under `os.Root`. Pointer activation must follow file `Sync()` and use an atomic rename.
+3. **Switching from managed to an invalid local command**. The [settings regression](../app_test.go) checks withdrawal and a path-specific error for missing paths, directories and files without POSIX executable permission. The old managed binary remains available during the switch to detect fallback.
 4. **Sidecar crash or plugin uninstall while tasks exist**: Stopping or uninstalling `@precinct/pi` or `@precinct/codex` unregisters the runtime in Alcove and terminates active adapter processes; subsequent prompts on tasks bound to that runtime must fail explicitly in Chinese without silently downgrading to `dsh`.
 5. **Cross-platform adapter launch without system `node` on `PATH`**: Registering the sidecar binary itself (`<sidecar> adapter`) lets Alcove's `Launch` inject `ALCOVE_NODE` and `ALCOVE_RUNTIME_MODULES` before invoking the Node adapter, avoiding reliance on a globally installed Node runtime.
 
