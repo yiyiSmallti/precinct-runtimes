@@ -25,6 +25,8 @@ const adapter = path.join(process.cwd(), 'adapter', 'claude-code', 'bin.js')
 const fakeClaudeSrc = path.join(process.cwd(), 'e2e', 'fixtures', 'fake-claude.mjs')
 
 // ---- fake bridge: unix socket speaking alcove-bridge/1 -------------------
+const sockPath = (dir, name) => process.platform === 'win32' ? `\\\\.\\pipe\\${path.basename(dir)}-${name}` : path.join(dir, name)
+
 function fakeBridge (socketPath, { outcome = 'allowed-once', drop = false, seen, onAsk, onCancel } = {}) {
   const server = net.createServer((socket) => {
     let buf = ''
@@ -128,7 +130,7 @@ async function runTurnScenario (name, { outcome, drop, readOnly = false, native 
   const claudeBin = installFakeClaude(binDir, behavior)
   const logPath = path.join(work, 'claude-log.jsonl')
   const stateDir = path.join(work, 'state')
-  const bridgePath = path.join(work, 'bridge.sock')
+  const bridgePath = sockPath(work, 'bridge.sock')
   const seen = []
   let bridge
   if (!bridgeOff) bridge = await fakeBridge(bridgePath, { outcome, drop, seen })
@@ -245,7 +247,7 @@ function cleanup (res, bridge) {
     res.drv.kill()
     await new Promise((r) => setTimeout(r, 300))
     const seen2 = []
-    const bridgePath2 = path.join(res.work, 'bridge2.sock')
+    const bridgePath2 = sockPath(res.work, 'bridge2.sock')
     const bridge2 = await fakeBridge(bridgePath2, { outcome: 'allowed-once', seen: seen2 })
     const env2 = { ...res.env, ALCOVE_BRIDGE_HOST: bridgePath2 }
     const drv2 = driveAdapter({ env: env2 })
@@ -365,7 +367,7 @@ async function scenario (name, behavior, run) {
 await scenario('并发审批按来源会话绑定；取消仅撤回对应审批', 'perm', async ({ work, start, entries }) => {
   const asks = []
   const cancelled = []
-  const socketPath = path.join(work, 'bridge.sock')
+  const socketPath = sockPath(work, 'bridge.sock')
   const bridge = await fakeBridge(socketPath, {
     onAsk: (m, socket) => asks.push({ m, socket }), onCancel: (id) => cancelled.push(id)
   })
@@ -407,7 +409,7 @@ await scenario('旧进程迟到的 result 和 close 不结束替换进程的回�
   const ready = path.join(work, 'ready')
   const release = path.join(work, 'release')
   const asks = []
-  const socketPath = path.join(work, 'bridge.sock')
+  const socketPath = sockPath(work, 'bridge.sock')
   const bridge = await fakeBridge(socketPath, { seen: asks })
   try {
     const { drv, prompt, wait } = await start({
@@ -418,7 +420,7 @@ await scenario('旧进程迟到的 result 和 close 不结束替换进程的回�
     await wait('s')
     const args = entries().find(e => e.kind === 'spawn').argv
     const oldConfig = args[args.indexOf('--mcp-config') + 1]
-    assert.equal(fs.statSync(oldConfig).mode & 0o777, 0o600)
+    if (process.platform !== 'win32') assert.equal(fs.statSync(oldConfig).mode & 0o777, 0o600)
     const oldServer = JSON.parse(fs.readFileSync(oldConfig, 'utf8')).mcpServers.alcove
     assert(!oldServer.args.some(arg => arg.includes(oldServer.env.ALCOVE_PERMISSION_TOKEN)))
     assert(!args.some(arg => arg.includes(oldServer.env.ALCOVE_PERMISSION_TOKEN)))

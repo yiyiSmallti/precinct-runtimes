@@ -127,6 +127,26 @@ export function writeFakeCommand (dir, name, source) {
   return file
 }
 
+// writeNpmShim lays out an npm global install: <dir>/node_modules/<pkg>/cli.js
+// holding source, and <dir>/<name>.cmd in npm cmd-shim's format.
+export function writeNpmShim (dir, name, pkg, source) {
+  const rel = path.join('node_modules', ...pkg.split('/'), 'cli.js')
+  fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true })
+  fs.writeFileSync(path.join(dir, rel), source)
+  const shim = path.join(dir, `${name}.cmd`)
+  fs.writeFileSync(shim, '@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\r\n' +
+    'IF EXIST "%dp0%\\node.exe" (\r\n  SET "_prog=%dp0%\\node.exe"\r\n) ELSE (\r\n  SET "_prog=node"\r\n  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n)\r\n\r\n' +
+    `endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\${rel.replaceAll('/', '\\')}" %*\r\n`, { mode: 0o755 })
+  return shim
+}
+
+// writeNodeCommand writes a node cli runnable by name on this platform: a
+// shebang script, or on Windows an npm .cmd shim.
+export function writeNodeCommand (dir, name, source) {
+  if (process.platform === 'win32') return writeNpmShim(dir, name, `fake-${name}`, source)
+  return writeFakeCommand(dir, name, `#!/usr/bin/env node\n${source}`)
+}
+
 export function nodePreamble () {
   return `#!/usr/bin/env node\n`
 }

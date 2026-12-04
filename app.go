@@ -158,7 +158,11 @@ func (a *app) resolveLocalChecked(prefs pluginPrefs) (exePath, summary string, e
 func checkClaudeVersion(exe string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, exe, "--version").Output()
+	cmd, err := commandFor(ctx, exe, "--version")
+	if err != nil {
+		return fmt.Errorf("无法启动本机 claude：%v", err)
+	}
+	out, err := cmd.Output()
 	if err != nil {
 		return fmt.Errorf("claude --version 运行失败：%v", err)
 	}
@@ -298,7 +302,12 @@ func (a *app) syncNativeRegistration() {
 		a.dropNative(ctx, "codex 没有解析成绝对路径，未登记 Codex（本机）")
 		return
 	}
-	out, err := exec.CommandContext(ctx, exe, "--version").Output()
+	cmd, err := commandFor(ctx, exe, "--version")
+	if err != nil {
+		a.dropNative(ctx, "无法解析 codex 垫片背后的脚本，未登记 Codex（本机）")
+		return
+	}
+	out, err := cmd.Output()
 	if err != nil {
 		a.dropNative(ctx, "codex --version 运行失败，未登记 Codex（本机）")
 		return

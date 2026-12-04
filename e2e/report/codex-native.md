@@ -1,6 +1,6 @@
 # codex-native
 
-node v24.22.3 · linux/x64 · 2026-12-03T18:50:31.201Z
+node v24.22.3 · linux/x64 · 2026-12-03T19:47:08.712Z
 
 | 步骤 | 结果 | 说明 |
 | --- | --- | --- |
@@ -12,3 +12,5 @@ node v24.22.3 · linux/x64 · 2026-12-03T18:50:31.201Z
 | PATH 没有 codex：不登记 codex-native（托管仍登记） | PASS |  |
 | 本机 app-server 保留两种 API Key，用户主目录无写入 | PASS |  |
 | 托管 app-server 只保留选中凭据并使用隔离目录 | PASS |  |
+| PATH 上的 npm 垫片 codex.cmd：解析到 cli.js 由 node 探测版本，登记 codex-native | PASS | codex.cmd |
+| npm 垫片 codex.cmd：app-server 由 node 启动背后的 cli.js，-c 参数原样传入 | PASS |  |

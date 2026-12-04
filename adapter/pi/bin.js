@@ -16,6 +16,7 @@ import {
 } from '../common/context.js'
 import { connectOriel } from '../common/oriel.js'
 import { createSdkServer } from '../common/sdk-server.js'
+import { resolveLaunch } from '../common/shim.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const extensionPath = path.join(__dirname, 'extension.mjs')
@@ -258,7 +259,8 @@ class PiSession {
       ALCOVE_PI_INIT_MODEL: defaultModel
     }
 
-    const proc = spawn(piBin, args, {
+    const launch = resolveLaunch(piBin)
+    const proc = spawn(launch.command, [...launch.args, ...args], {
       cwd: this.cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
       env: childEnv

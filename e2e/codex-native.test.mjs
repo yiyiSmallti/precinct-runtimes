@@ -9,7 +9,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { Report, hostHarness, tmpdir, writeFakeCommand } from './harness.mjs'
+import { Report, hostHarness, tmpdir, writeNodeCommand, writeNpmShim } from './harness.mjs'
 
 const report = new Report('codex-native 登记门控与本机隔离', 'codex-native.md')
 const sidecar = process.env.CODEX_TEST_SIDECAR || '/tmp/rt-bins/codex-sidecar'
@@ -19,8 +19,7 @@ if (!fs.existsSync(sidecar)) {
 }
 
 function fakeCodex (dir, versionOutput) {
-  return writeFakeCommand(dir, process.platform === 'win32' ? 'codex' : 'codex',
-    `#!/usr/bin/env node\nconsole.log(${JSON.stringify(versionOutput)})\n`)
+  return writeNodeCommand(dir, 'codex', `console.log(${JSON.stringify(versionOutput)})\n`)
 }
 
 async function gateCase (name, versionOutput, wantNative, fresh = false) {
@@ -74,7 +73,7 @@ await gateCase('默认配置且未安装托管版本：独立登记 codex-native
   const work = tmpdir('codex-gate-')
   const binDir = path.join(work, 'bin')
   fs.mkdirSync(binDir)
-  fakeCodex(binDir, 'codex-cli 0.173.0')
+  const fake = fakeCodex(binDir, 'codex-cli 0.173.0')
   const h = hostHarness(sidecar, {
     env: { ALCOVE_DATA_DIR: path.join(work, 'data'), PATH: binDir + path.delimiter + (process.env.PATH || '') },
     answers: { 'settings.read': {}, 'settings.write': {} }
@@ -87,11 +86,11 @@ await gateCase('默认配置且未安装托管版本：独立登记 codex-native
     fakeCodex(binDir, 'codex-cli 0.170.0')
     await submit()
     await h.waitFor(() => h.unregistrations.some((r) => r.kind === 'codex-native'), 4000)
-    fs.rmSync(path.join(binDir, 'codex'))
+    fs.rmSync(fake)
     fakeCodex(binDir, 'codex-cli 0.173.0')
     await submit()
     await h.waitFor(() => h.registrations.filter((r) => r.kind === 'codex-native').length === 2, 4000)
-    fs.rmSync(path.join(binDir, 'codex'))
+    fs.rmSync(fake)
     await submit()
     await h.waitFor(() => h.unregistrations.filter((r) => r.kind === 'codex-native').length === 2, 4000)
   } catch (e) { err = e } finally { h.kill() }
@@ -127,8 +126,7 @@ await gateCase('默认配置且未安装托管版本：独立登记 codex-native
 for (const native of [true, false]) {
   const work = tmpdir('codex-child-')
   const marker = path.join(work, 'observed.json')
-  const exe = writeFakeCommand(work, 'codex', `#!/usr/bin/env node
-const fs = require('node:fs')
+  const exe = writeNodeCommand(work, 'codex', `const fs = require('node:fs')
 fs.writeFileSync(process.env.TEST_MARKER, JSON.stringify({
   openai: process.env.OPENAI_API_KEY === 'synthetic-openai',
   custom: process.env.OTHER_API_KEY === 'synthetic-other',
@@ -162,6 +160,70 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     if (fs.existsSync(path.join(work, '.codex'))) throw new Error('unexpected write to ~/.codex')
   } catch (e) { err = e } finally { child.kill() }
   report.step(native ? '本机 app-server 保留两种 API Key，用户主目录无写入' : '托管 app-server 只保留选中凭据并使用隔离目录', err)
+}
+
+// npm installs codex as codex.cmd on Windows; elsewhere a PATH symlink to
+// the shim reaches the same discovery and --version probe.
+{
+  const work = tmpdir('codex-shim-')
+  const npmDir = path.join(work, 'npm')
+  const binDir = path.join(work, 'bin')
+  fs.mkdirSync(binDir)
+  const shim = writeNpmShim(npmDir, 'codex', '@openai/codex', 'console.log("codex-cli 0.173.0")\n')
+  let pathDir = npmDir
+  if (process.platform !== 'win32') {
+    fs.symlinkSync(shim, path.join(binDir, 'codex'))
+    pathDir = binDir
+  }
+  const h = hostHarness(sidecar, {
+    env: { ALCOVE_DATA_DIR: path.join(work, 'data'), PATH: pathDir + path.delimiter + (process.env.PATH || '') },
+    answers: { 'settings.read': {}, 'settings.write': {} }
+  })
+  let err = null
+  let detail = ''
+  try {
+    await h.hello()
+    const nat = await h.waitFor(() => h.registrations.find((r) => r.kind === 'codex-native'), 12000)
+    detail = path.basename(nat.env.PRECINCT_RUNTIME_BIN)
+    if (fs.realpathSync.native(nat.env.PRECINCT_RUNTIME_BIN) !== fs.realpathSync.native(shim)) {
+      throw new Error(`PRECINCT_RUNTIME_BIN ${nat.env.PRECINCT_RUNTIME_BIN}`)
+    }
+  } catch (e) { err = e } finally { h.kill() }
+  report.step('PATH 上的 npm 垫片 codex.cmd：解析到 cli.js 由 node 探测版本，登记 codex-native', err, detail)
+}
+
+// The adapter starts app-server through the shim's script with node, so
+// quoted -c overrides reach codex verbatim instead of through cmd.exe.
+{
+  const work = tmpdir('codex-shim-')
+  const marker = path.join(work, 'argv.json')
+  const shim = writeNpmShim(path.join(work, 'npm'), 'codex', '@openai/codex', `const fs = require('node:fs')
+fs.writeFileSync(process.env.TEST_MARKER, JSON.stringify(process.argv.slice(2)))
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const m = JSON.parse(line)
+  if (m.id !== undefined) console.log(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: {} }))
+})
+`)
+  const gitRoot = path.join(work, 'wt "git" & dir')
+  const adapter = path.join(process.cwd(), 'adapter', 'codex', 'bin.js')
+  const { spawn } = await import('node:child_process')
+  const child = spawn(process.execPath, [adapter, '--native'], {
+    env: {
+      PATH: process.env.PATH, HOME: work, TEST_MARKER: marker, PRECINCT_RUNTIME_BIN: shim,
+      PRECINCT_RUNTIME_STATE: path.join(work, 'state'), ALCOVE_WORKTREE_GIT_WRITABLE: gitRoot
+    }, stdio: ['pipe', 'ignore', 'pipe']
+  })
+  let err = null
+  try {
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { cwd: work, provider: 'openai' } }) + '\n')
+    child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'session/prompt', params: { sessionId: 'test', contentBlocks: [] } }) + '\n')
+    const deadline = Date.now() + 5000
+    while (!fs.existsSync(marker) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 25))
+    const argv = JSON.parse(fs.readFileSync(marker, 'utf8'))
+    const want = ['app-server', '--listen', 'stdio://', '-c', `sandbox_workspace_write.writable_roots+=[${JSON.stringify(gitRoot)}]`]
+    if (JSON.stringify(argv) !== JSON.stringify(want)) throw new Error(`argv ${JSON.stringify(argv)}`)
+  } catch (e) { err = e } finally { child.kill() }
+  report.step('npm 垫片 codex.cmd：app-server 由 node 启动背后的 cli.js，-c 参数原样传入', err)
 }
 
 report.write(`node ${process.version} · ${process.platform}/${process.arch} · ${new Date().toISOString()}`)
