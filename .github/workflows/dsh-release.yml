@@ -1,0 +1,84 @@
+name: dsh runtime release
+
+on:
+  push:
+    tags:
+      - 'dsh-v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: darwin-arm64
+            runner: macos-15
+          - platform: darwin-amd64
+            runner: macos-15-intel
+          - platform: windows-amd64
+            runner: windows-2025
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.11.1'
+      - name: Build archive and check the extracted SDK profile
+        id: archive
+        shell: bash
+        env:
+          PLATFORM: ${{ matrix.platform }}
+          DSH_TELEMETRY_DISABLED: '1'
+          NO_UPDATE_NOTIFIER: '1'
+          npm_config_update_notifier: 'false'
+        run: |
+          set -euo pipefail
+          archive=$(dsh/build-archive.sh "$PLATFORM" dist)
+          mkdir -p smoke
+          if [[ "$PLATFORM" == windows-* ]]; then
+            "$(cygpath -u "${SystemRoot:-${SYSTEMROOT:-C:/Windows}}")/System32/tar.exe" -xf "$archive" -C smoke
+          else
+            tar -xzf "$archive" -C smoke
+          fi
+          (
+            cd smoke/dsh
+            node -e 'for (const name of ["node-pty", "koffi", "sharp"]) require(name)'
+          )
+          export DSH_HOME
+          DSH_HOME=$(node -p "require('node:path').resolve('smoke/home')")
+          node smoke/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js \
+            --profile archive-smoke --from-default-profile sdk --dump-config > smoke/config.json
+          echo "path=dist/${archive##*/}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dsh-${{ matrix.platform }}
+          path: ${{ steps.archive.outputs.path }}
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dsh-*
+          path: artifacts
+          merge-multiple: true
+      - name: Publish archives and SHA-256 sums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        working-directory: artifacts
+        run: |
+          set -euo pipefail
+          assets=(dsh-*-darwin-arm64.tar.gz dsh-*-darwin-amd64.tar.gz dsh-*-windows-amd64.zip)
+          sha256sum "${assets[@]}" | tee SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+            "${assets[@]}" SHA256SUMS

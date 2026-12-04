@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [[ $# -lt 1 || -z $1 ]]; then
-  echo "Usage: $0 <destination> [pi|codex ...]" >&2
+  echo "Usage: $0 <destination> [pi|codex|claude-code|dsh ...]" >&2
   exit 2
 fi
 
@@ -12,13 +12,13 @@ dest=$(cd -- "$1" && pwd)
 cd "$root"
 shift
 
-providers=(pi codex claude-code)
+providers=(pi codex claude-code dsh)
 if [[ $# -gt 0 ]]; then
   providers=("$@")
 fi
 for provider in "${providers[@]}"; do
   case "$provider" in
-    pi|codex|claude-code) ;;
+    pi|codex|claude-code|dsh) ;;
     *) echo "Unknown runtime provider: $provider" >&2; exit 2 ;;
   esac
   rm -rf -- "$dest/$provider" "$dest/precinct-$provider-"*.tgz

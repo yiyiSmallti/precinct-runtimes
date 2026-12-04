@@ -63,10 +63,6 @@ func runAdapter(extraArgs []string) error {
 		selfExe = realExe
 	}
 	pkgRoot := filepath.Dir(filepath.Dir(selfExe))
-	script := filepath.Join(pkgRoot, "adapter", providerID, "bin.js")
-	if _, err := os.Stat(script); err != nil {
-		return fmt.Errorf("adapter entry script missing at %s: %w", script, err)
-	}
 	nodeExe := os.Getenv("ALCOVE_NODE")
 	if nodeExe == "" {
 		var lookErr error
@@ -74,6 +70,13 @@ func runAdapter(extraArgs []string) error {
 		if lookErr != nil {
 			return errors.New("ALCOVE_NODE is unset and node was not found on PATH")
 		}
+	}
+	if providerID == "dsh" {
+		return runDSHAdapter(pkgRoot, nodeExe)
+	}
+	script := filepath.Join(pkgRoot, "adapter", providerID, "bin.js")
+	if _, err := os.Stat(script); err != nil {
+		return fmt.Errorf("adapter entry script missing at %s: %w", script, err)
 	}
 	return execNode(nodeExe, append([]string{script}, extraArgs...))
 }
@@ -184,6 +187,8 @@ func serve(ctx context.Context, a *app) error {
 				return nil, errors.New("Alcove handshake has not completed")
 			}
 			switch method {
+			case "onWorkspaceEvent":
+				return struct{}{}, a.onWorkspaceEvent(raw)
 			case "onUiAction":
 				var action alcove.UIAction
 				if err := json.Unmarshal(raw, &action); err != nil {
@@ -195,6 +200,20 @@ func serve(ctx context.Context, a *app) error {
 				return jsonrpc.Then{Result: struct{}{}, After: cancel}, nil
 			default:
 				return nil, jsonrpc.Errorf(jsonrpc.CodeMethodNotFound, "unsupported sidecar method")
+			}
+		},
+		OnNotify: func(method string, raw json.RawMessage) {
+			if method != "onWorkspaceEvent" {
+				return
+			}
+			select {
+			case <-ready:
+				go func() {
+					if err := a.onWorkspaceEvent(raw); err != nil {
+						a.log("warn", err.Error())
+					}
+				}()
+			default:
 			}
 		},
 	})

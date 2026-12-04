@@ -6,7 +6,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.resolve(__dirname, '..')
 const [destination, versionOverride, ...selected] = process.argv.slice(2)
 const providers = JSON.parse(readFileSync(path.join(repoRoot, 'providers.json'), 'utf8'))
-const versions = { pi: '0.2.0', codex: '0.2.0', 'claude-code': '0.2.0' }
+const versions = { pi: '0.2.0', codex: '0.2.0', 'claude-code': '0.2.0', dsh: '0.1.0' }
 const targets = selected.length > 0 ? selected : Object.keys(providers)
 
 for (const id of targets) {
@@ -15,9 +15,13 @@ for (const id of targets) {
   const version = versionOverride || versions[id]
   const dir = path.join(destination, id)
   mkdirSync(path.join(dir, 'bin'), { recursive: true })
-  mkdirSync(path.join(dir, 'adapter'), { recursive: true })
-  cpSync(path.join(repoRoot, 'adapter', 'common'), path.join(dir, 'adapter', 'common'), { recursive: true })
-  cpSync(path.join(repoRoot, 'adapter', id), path.join(dir, 'adapter', id), { recursive: true })
+  if (id === 'dsh') {
+    cpSync(path.join(repoRoot, 'bridge'), path.join(dir, 'bridge'), { recursive: true })
+  } else {
+    mkdirSync(path.join(dir, 'adapter'), { recursive: true })
+    cpSync(path.join(repoRoot, 'adapter', 'common'), path.join(dir, 'adapter', 'common'), { recursive: true })
+    cpSync(path.join(repoRoot, 'adapter', id), path.join(dir, 'adapter', id), { recursive: true })
+  }
   copyFileSync(path.join(repoRoot, 'LICENSE'), path.join(dir, 'LICENSE'))
 
   const pkg = {
@@ -39,6 +43,11 @@ for (const id of targets) {
         windows: 'bin/managed-runtime.exe'
       }
     }
+  }
+  if (id === 'dsh') {
+    pkg.alcove.host = '>=0.1.7 <0.2.0'
+    pkg.files = ['bin', 'bridge', 'LICENSE']
+    pkg.alcove.capabilities.push('workspace_hook')
   }
   writeFileSync(path.join(dir, 'package.json'), JSON.stringify(pkg, null, 2) + '\n')
 }
