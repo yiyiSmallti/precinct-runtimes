@@ -109,6 +109,8 @@ function frontmatter (raw) {
       while (i + 1 < lines.length && (/^\s/.test(lines[i + 1]) || lines[i + 1] === '')) block.push(lines[++i].trim())
       value = value[0] === '>' ? block.join(' ').replace(/\s+/g, ' ').trim() : block.join('\n').trim()
     } else {
+      // A plain scalar ends at ` #` (YAML inline comment); quoted ones keep it.
+      if (!/^["']/.test(value)) value = value.replace(/\s+#.*$/, '')
       value = value.replace(/^"(.*)"$/, (_, v) => JSON.parse(`"${v}"`)).replace(/^'(.*)'$/, (_, v) => v.replaceAll("''", "'"))
     }
     fields[m[1]] = value
@@ -130,7 +132,7 @@ function scanSkillDir (dir) {
         description: fields.description || ent.name,
         path: file,
         // Skills marked this way run only when the user types /name (dsh's rule too).
-        modelInvocable: fields['disable-model-invocation'] !== 'true'
+        modelInvocable: !/^(?:true|True|TRUE)$/.test(fields['disable-model-invocation'] || '')
       })
     } catch {}
   }

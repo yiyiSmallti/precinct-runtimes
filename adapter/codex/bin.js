@@ -183,14 +183,15 @@ function buildDynamicTools () {
   return specs
 }
 
-function buildDeveloperInstructions () {
+// cwd lets a project's .agents/skills override a plugin skill of the same name, as `/name` does.
+function buildDeveloperInstructions (cwd) {
   return buildAlcoveInstructions({
     soul,
     personalProfile: readPersonalProfile(),
     cliSkills: collectManagedCliSkills(),
     personalSkills: discoverPersonalSkills(),
     // Not extraUserRoots: Codex would list disable-model-invocation skills too.
-    pluginSkills: discoverPluginSkills(),
+    pluginSkills: discoverPluginSkills(cwd),
     hasOriel: Boolean(oriel)
   })
 }
@@ -665,7 +666,7 @@ function setStatus (s, status) {
 
 async function ensureSessionThread (s) {
   const { providerName } = await ensureAppServer()
-  const devInstructions = NATIVE ? undefined : buildDeveloperInstructions()
+  const devInstructions = NATIVE ? undefined : buildDeveloperInstructions(s.cwd)
   if (s.threadId && s.threadLoaded) return s.threadId
   if (s.threadId) {
     try {
