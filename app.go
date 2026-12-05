@@ -73,20 +73,24 @@ func (a *app) bootstrap() {
 			a.mu.Unlock()
 		}
 	}
-	// Reload releases if overridden by env var.
-	if providers, err := decodeJSON[map[string]provider](providersJSON); err == nil {
-		if rels, err := loadReleases(providers); err == nil {
-			if pin, ok := rels[a.provider.Kind]; ok {
-				a.mu.Lock()
-				a.pin = pin
-				a.mu.Unlock()
-			}
-		}
-	}
 	a.syncRegistration()
 	if a.hello.Has("settings_page") {
 		a.updatePage()
 	}
+}
+
+func (a *app) onWorkspaceEvent(raw json.RawMessage) error {
+	if a.provider.Kind != "dsh" || !a.hello.Has("workspace_hook") {
+		return nil
+	}
+	var event alcove.WorkspaceEvent
+	if err := json.Unmarshal(raw, &event); err != nil {
+		return err
+	}
+	if event.Kind != "removed" {
+		return nil
+	}
+	return removeDSHWorkspace(a.store.dataDir, event.Workspace.ID)
 }
 
 func (a *app) resolveBinary(prefs pluginPrefs) (exePath, summary string, err error) {
@@ -96,6 +100,9 @@ func (a *app) resolveBinary(prefs pluginPrefs) (exePath, summary string, err err
 		return a.resolveLocalChecked(prefs)
 	}
 	if prefs.effectiveSource() == "local" {
+		if a.provider.Kind == "dsh" {
+			return a.resolveLocalChecked(prefs)
+		}
 		target := strings.TrimSpace(prefs.CommandPath)
 		if target == "" {
 			found, findErr := locateLocalCommand(a.provider.Command)
@@ -128,7 +135,7 @@ func (a *app) resolveBinary(prefs pluginPrefs) (exePath, summary string, err err
 }
 
 // resolveLocalChecked resolves the local command and checks its version
-// against the supported range (claude-code: 2.1.x).
+// against the supported upstream versions.
 func (a *app) resolveLocalChecked(prefs pluginPrefs) (exePath, summary string, err error) {
 	target := strings.TrimSpace(prefs.CommandPath)
 	if target == "" {
@@ -145,12 +152,39 @@ func (a *app) resolveLocalChecked(prefs pluginPrefs) (exePath, summary string, e
 	if fi, statErr := os.Stat(abs); statErr != nil || fi.IsDir() {
 		return "", "无法访问本机命令：" + abs, errors.New("command path is not usable")
 	}
+	if a.provider.Kind == "dsh" {
+		if err := checkDSHVersion(abs); err != nil {
+			return "", err.Error(), err
+		}
+	}
 	if providerID == "claude-code" {
 		if verr := checkClaudeVersion(abs); verr != nil {
 			return "", verr.Error(), verr
 		}
 	}
 	return abs, "本机命令：" + abs, nil
+}
+
+func checkDSHVersion(exe string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd, err := dshCommand(ctx, exe, os.Getenv("ALCOVE_NODE"), "--version")
+	if err != nil {
+		return err
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("dsh --version 运行失败：%w", err)
+	}
+	version := strings.TrimSpace(string(out))
+	ok, err := dshVersionSatisfies(version, supportedDSH)
+	if err != nil {
+		return fmt.Errorf("无法识别本机 dsh 版本，需要 %s", supportedDSH)
+	}
+	if !ok {
+		return fmt.Errorf("本机 dsh 版本 %q 不在受支持的 %s 范围内", version, supportedDSH)
+	}
+	return nil
 }
 
 // checkClaudeVersion gates claude on 2.1.x (ADR 0008 block 4: only that
@@ -241,7 +275,7 @@ func (a *app) syncRegistration() error {
 		Title:    a.provider.Title,
 		Command:  a.selfExe,
 		Args:     []string{"adapter"},
-		ReadOnly: true,
+		ReadOnly: a.provider.Kind != "dsh",
 		Env: map[string]string{
 			"PRECINCT_RUNTIME_BIN":      exePath,
 			"PRECINCT_RUNTIME_DATA_DIR": a.store.dataDir,
@@ -431,33 +465,47 @@ func (a *app) savePrefs(raw json.RawMessage) error {
 	return nil
 }
 
+// Re-read the pins for an update so a changed or invalid override cannot
+// silently install the release that was selected at sidecar startup.
+func (a *app) installPin() (release, error) {
+	providers, err := decodeJSON[map[string]provider](providersJSON)
+	if err != nil {
+		return release{}, err
+	}
+	releases, err := loadReleases(providers)
+	if err != nil {
+		return release{}, err
+	}
+	pin, ok := releases[a.provider.Kind]
+	a.mu.Lock()
+	a.pin = pin
+	a.mu.Unlock()
+	if !ok {
+		return release{}, fmt.Errorf("%s 尚无可下载的托管归档", a.provider.Title)
+	}
+	return pin, nil
+}
+
 func (a *app) perform(ctx context.Context, job *operation) {
 	defer close(job.done)
 	defer job.cancel()
 	a.updatePage()
 
-	if providers, err := decodeJSON[map[string]provider](providersJSON); err == nil {
-		if rels, err := loadReleases(providers); err == nil {
-			if pin, ok := rels[a.provider.Kind]; ok {
-				a.mu.Lock()
-				a.pin = pin
-				a.mu.Unlock()
-			}
-		}
-	}
-
-	a.mu.Lock()
-	pin := a.pin
-	a.mu.Unlock()
-
 	var result string
 	var err error
 	switch job.action {
 	case "install", "update":
-		err = a.store.install(ctx, pin, a.platform)
+		var pin release
+		pin, err = a.installPin()
 		if err == nil {
-			_ = a.syncRegistration()
-			result = "安装完成，运行时已注册到个人工作区。"
+			err = a.store.install(ctx, pin, a.platform)
+		}
+		if err == nil {
+			if err = a.syncRegistration(); err == nil {
+				result = "安装完成，运行时已注册到个人工作区。"
+			} else {
+				err = fmt.Errorf("安装完成，注册运行时失败：%w", err)
+			}
 		}
 	case "remove":
 		err = a.store.remove()
@@ -549,7 +597,7 @@ func (a *app) page() settingsPage {
 	prefs, job, feedback, pin := a.prefs, a.job, a.feedback, a.pin
 	a.mu.Unlock()
 
-	_, summary, _ := a.resolveBinary(prefs)
+	exe, summary, resolveErr := a.resolveBinary(prefs)
 	srcSection := section{
 		Title:       "运行来源与隔离状态",
 		Description: summary + "\n隔离目录：" + a.store.statePath() + "\n凭据策略：仅使用 Alcove 系统凭据库中的 API Key，不使用订阅登录或外部 ~/.pi、~/.codex 配置。",
@@ -576,6 +624,13 @@ func (a *app) page() settingsPage {
 		},
 	}
 
+	if a.provider.Kind == "dsh" {
+		if pin.Version == "" && prefs.effectiveSource() == "managed" && exe == "" && resolveErr == nil {
+			summary = "dsh 托管归档尚未发布。"
+		}
+		srcSection.Description = summary + "\ndsh 数据目录：" + filepath.Join(a.store.dataDir, "dsh")
+		srcSection.Fields[1].Help += " 支持版本 " + supportedDSH + "。"
+	}
 	sections := []section{srcSection}
 
 	cur, curErr := a.store.current()
@@ -590,6 +645,12 @@ func (a *app) page() settingsPage {
 		switch {
 		case curErr != nil:
 			managedSec.Fields = []field{{ID: "remove", Type: "button", Label: "清理异常文件", Style: "danger"}}
+		case a.provider.Kind == "dsh" && pin.Version == "":
+			managedSec.Description = "此版本尚未发布 dsh 托管归档，可选择本机命令。"
+			if cur.absolute != "" {
+				managedSec.Description += " 当前已安装 " + cur.Version + "。"
+				managedSec.Fields = []field{{ID: "remove", Type: "button", Label: "移除托管文件", Style: "danger"}}
+			}
 		case cur.absolute == "":
 			managedSec.Fields = []field{{ID: "install", Type: "button", Label: "安装运行时", Style: "primary"}}
 		default:

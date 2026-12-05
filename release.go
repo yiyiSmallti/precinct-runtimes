@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -30,7 +31,9 @@ type asset struct {
 	URL    string `json:"url"`
 	SHA256 string `json:"sha256"`
 	Format string `json:"format"`
-	Member string `json:"member"`
+	Member string `json:"member,omitempty"`
+	Tree   bool   `json:"tree,omitempty"`
+	Entry  string `json:"entry,omitempty"`
 }
 
 func decodeJSON[T any](data []byte) (T, error) {
@@ -60,14 +63,6 @@ func loadReleases(providers map[string]provider) (map[string]release, error) {
 		return nil, fmt.Errorf("read embedded releases: %w", err)
 	}
 	want := 0
-	for _, p := range providers {
-		if p.ManagedDownload == nil || *p.ManagedDownload {
-			want++
-		}
-	}
-	if len(releases) != want {
-		return nil, errors.New("releases must describe every downloadable runtime provider")
-	}
 	platforms := []string{"darwin-arm64", "darwin-amd64", "windows-amd64"}
 	for id, p := range providers {
 		if p.ManagedDownload != nil && !*p.ManagedDownload {
@@ -75,6 +70,10 @@ func loadReleases(providers map[string]provider) (map[string]release, error) {
 			continue
 		}
 		r, ok := releases[id]
+		if id == "dsh" && !ok {
+			continue
+		}
+		want++
 		if !ok || !versionPattern.MatchString(r.Version) || len(r.Assets) != len(platforms) {
 			return nil, fmt.Errorf("invalid version or platform list for %s", id)
 		}
@@ -84,6 +83,9 @@ func loadReleases(providers map[string]provider) (map[string]release, error) {
 				return nil, fmt.Errorf("%s %s: %w", id, platform, err)
 			}
 		}
+	}
+	if len(releases) != want {
+		return nil, errors.New("unexpected runtime provider in releases")
 	}
 	return releases, nil
 }
@@ -100,10 +102,31 @@ func (a asset) validate() error {
 	if a.Format != "zip" && a.Format != "tar.gz" {
 		return errors.New("release format must be zip or tar.gz")
 	}
-	if _, ok := archivePath(a.Member); !ok || strings.HasSuffix(a.Member, "/") {
+	if a.Tree {
+		if a.Member != "" || !validTreePath(a.Entry) {
+			return errors.New("tree asset requires a valid entry path and no member")
+		}
+		return nil
+	}
+	if _, ok := archivePath(a.Member); !ok || strings.HasSuffix(a.Member, "/") || a.Entry != "" {
 		return errors.New("invalid archive member path")
 	}
 	return nil
+}
+
+func validTreePath(name string) bool {
+	clean, ok := archivePath(name)
+	if !ok || name != clean {
+		return false
+	}
+	for _, part := range strings.Split(name, "/") {
+		// Windows can silently discard trailing dots and spaces in path components.
+		if strings.HasSuffix(part, ".") || strings.HasSuffix(part, " ") {
+			return false
+		}
+	}
+	_, err := filepath.Localize(name)
+	return err == nil
 }
 
 func downloadURL(u *url.URL, allowLoopback bool) bool {

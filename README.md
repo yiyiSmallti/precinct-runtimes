@@ -1,13 +1,19 @@
-# 运行时插件 · Pi、Codex 与 Claude Code
+# 运行时插件 · Pi、Codex、Claude Code 与 dsh
 
 Precinct 系列组件之一，总览与跨项目协议见 [precinct-charter](https://github.com/yiyiSmallti/precinct-charter)（[ADR 0007](https://github.com/yiyiSmallti/precinct-charter/blob/main/docs/adr/0007-plugin-runtimes-pi-and-codex.md)）。
 
-本仓库构建 Alcove 个人工作区的三个可选运行时插件，适用于 macOS arm64/Intel 与 Windows x64。运行时分别为 `@precinct/pi`（`pi`）、`@precinct/codex`（`codex`）和 `@precinct/claude-code`（`claude-code`）。
+本仓库构建 Alcove 个人工作区的四个可选运行时插件，适用于 macOS arm64/Intel 与 Windows x64。运行时分别为 `@precinct/pi`（`pi`）、`@precinct/codex`（`codex`）、`@precinct/claude-code`（`claude-code`）和 `@precinct/dsh`（`dsh`）。
 
 ## 结构
 
 - **Go 原生边车**：声明 `runtime_provider` 与 `settings_page` 能力，在 `<数据目录>/managed-runtime/{pi,codex}` 下按平台版本锁（`releases.json`）下载并经 SHA-256 校验后原子切换 `current.json`，或校验复用本机已安装的 `pi` / `codex` 可执行文件，就绪后经 `alcove-plugin/1` 注册对应运行时。
 - **Node 协议适配层**：由 Alcove 随包的 Node 直接运行，一端讲 Alcove 运行时 JSON-RPC 子集与宿主回连协议 `alcove-bridge/1`，另一端驱动 `pi --mode rpc` 或 `codex app-server --listen stdio://`；状态隔离在 `<数据目录>/runtimes/{pi,codex}`，仅使用 Alcove 系统钥匙串 API Key 凭据，统一接入 `workspace-write + ask` 越界审批、提问表单、`SOUL.md`（`Index` 人格）、个人上下文、`oriel/2` 浏览器工具与 `precinct-cli` 技能；当 `Codex` 搭配非 Responses 凭据路由时自动启用进程内随机端口 Bearer 鉴权 `/v1/responses` → `@earendil-works/pi-ai` 转换服务。
+
+## dsh 运行时
+
+在个人工作区的 dsh 设置页可选择下载锁定版本，或填写本机 dsh 命令路径。本机命令须满足 `>=0.2.1-rc.5 <0.2.2`，包括 `0.2.1-rc.5` 和 `0.2.1`。首次离线使用需要预先安装兼容的本机命令。目前发布清单尚无 dsh 归档，正式发布并填写各平台 SHA-256 后即可托管下载。
+
+dsh 沿用 `<数据目录>/dsh` 中的会话和 profile。启动时将插件自带的 bridge 及工作区启用的兼容 Cordis bundle 复制进 profile，保留旧会话和已有的 node_modules。插件使用 Alcove 随附的 Node，无需安装 pnpm。首版仅支持自包含 bundle；dsh 不支持组织工作区及通过 `ALCOVE_MCP_CONFIG` 提供的插件 MCP。
 
 ## 工作区插件 MCP
 

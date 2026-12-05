@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -19,7 +20,7 @@ const pointerName = "current.json"
 
 var (
 	unusedScratch = regexp.MustCompile(`^\.(stage|current)-[0-9a-f]{32}$`)
-	managedFolder = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z._+-]{0,79}-[0-9a-f]{32}$`)
+	managedFolder = regexp.MustCompile(`^([0-9A-Za-z][0-9A-Za-z._+-]{0,79})-([0-9a-f]{8}|[0-9a-f]{32})$`)
 )
 
 type pointer struct {
@@ -111,7 +112,7 @@ func (s store) readPointer(root *os.Root) (installation, error) {
 		return installation{}, err
 	}
 
-	const maxPointer = 4096
+	const maxPointer = 32 << 10 // Includes a JSON-escaped tree entry path.
 	if !info.Mode().IsRegular() || info.Size() > maxPointer {
 		return installation{}, errors.New("invalid current.json file")
 	}
@@ -126,9 +127,12 @@ func (s store) readPointer(root *os.Root) (installation, error) {
 	}
 	p, err := decodeJSON[pointer](b)
 	folder, exe, ok := strings.Cut(p.Executable, "/")
-	if err != nil || len(b) > maxPointer || !ok || exe != s.exeName() ||
-		!versionPattern.MatchString(p.Version) ||
-		(folder != p.Version && (!managedFolder.MatchString(folder) || !strings.HasPrefix(folder, p.Version+"-"))) {
+	parts := managedFolder.FindStringSubmatch(folder)
+	versioned := parts != nil && parts[1] == p.Version
+	tree := versioned && len(parts[2]) == 8
+	if err != nil || len(b) > maxPointer || !ok || !versionPattern.MatchString(p.Version) ||
+		(folder != p.Version && !versioned) ||
+		(tree && !validTreePath(exe)) || (!tree && exe != s.exeName()) {
 		return installation{}, errors.New("invalid executable pointer in current.json")
 	}
 
@@ -137,14 +141,27 @@ func (s store) readPointer(root *os.Root) (installation, error) {
 		return installation{}, fmt.Errorf("open installed version: %w", err)
 	}
 	defer verDir.Close()
+	for dir := path.Dir(exe); dir != "."; dir = path.Dir(dir) {
+		parent, err := verDir.Lstat(dir)
+		if err != nil {
+			return installation{}, err
+		}
+		if !parent.IsDir() {
+			return installation{}, errors.New("invalid directory in tree entry path")
+		}
+	}
 	info, err = verDir.Lstat(exe)
 	if err != nil {
 		return installation{}, fmt.Errorf("locate installed executable: %w", err)
 	}
-	if !info.Mode().IsRegular() || (runtime.GOOS != "windows" && info.Mode().Perm()&0o100 == 0) {
+	if !info.Mode().IsRegular() || !runnableMode(exe, info.Mode(), tree) {
 		return installation{}, errors.New("current executable is not a runnable regular file")
 	}
 	return installation{p, filepath.Join(s.rootPath(), folder, exe), folder}, nil
+}
+
+func runnableMode(name string, mode os.FileMode, tree bool) bool {
+	return runtime.GOOS == "windows" || mode.Perm()&0o100 != 0 || (tree && strings.HasSuffix(name, ".js"))
 }
 
 func (s store) install(ctx context.Context, r release, platform string) error {
@@ -173,6 +190,11 @@ func (s store) install(ctx context.Context, r release, platform string) error {
 	suffix := hex.EncodeToString(nonce[:])
 	scratch := ".stage-" + suffix
 	folder := r.Version + "-" + suffix
+	entry := s.exeName()
+	if a.Tree {
+		folder = r.Version + "-" + suffix[:8]
+		entry = a.Entry
+	}
 	if err := root.Mkdir(scratch, 0o700); err != nil {
 		return err
 	}
@@ -183,10 +205,10 @@ func (s store) install(ctx context.Context, r release, platform string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := root.Rename(scratch, folder); err != nil {
+	if err := root.Rename(filepath.Join(scratch, "payload"), folder); err != nil {
 		return err
 	}
-	p := pointer{Version: r.Version, Executable: folder + "/" + s.exeName()}
+	p := pointer{Version: r.Version, Executable: folder + "/" + entry}
 	if err := writePointer(root, p, suffix); err != nil {
 		root.RemoveAll(folder)
 		return fmt.Errorf("activate verified executable: %w", err)
@@ -203,15 +225,24 @@ func (s store) stage(ctx context.Context, root *os.Root, a asset, dirname string
 		return err
 	}
 	defer stage.Close()
+	payload, err := openDirectory(stage, "payload", true)
+	if err != nil {
+		return err
+	}
+	defer payload.Close()
 	archive, err := stage.OpenFile("download", os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
 	err = download(ctx, a, archive)
 	if err == nil {
-		err = writeNewFile(stage, s.exeName(), 0o700, func(dest io.Writer) error {
-			return extract(ctx, a, archive, dest)
-		})
+		if a.Tree {
+			err = extractTree(ctx, a, archive, payload)
+		} else {
+			err = writeNewFile(payload, s.exeName(), 0o700, func(dest io.Writer) error {
+				return extract(ctx, a, archive, dest)
+			})
+		}
 	}
 	if closeErr := archive.Close(); err == nil {
 		err = closeErr

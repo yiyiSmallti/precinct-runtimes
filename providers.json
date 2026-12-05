@@ -17,5 +17,12 @@
     "command": "claude",
     "description": "将 Claude Code 作为 Alcove 可选运行时接入：本机 claude 命令，权限经 MCP 映射进 Alcove 收件箱，共享系统凭据与个人上下文。",
     "managedDownload": false
+  },
+  "dsh": {
+    "kind": "dsh",
+    "title": "dsh",
+    "command": "dsh",
+    "description": "在 Alcove 个人工作区运行 dsh，继续已有任务并加载工作区启用的 Cordis bundle。",
+    "managedDownload": true
   }
 }
