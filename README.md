@@ -2,7 +2,7 @@
 
 Precinct 系列组件之一，总览与跨项目协议见 [precinct-charter](https://github.com/yiyiSmallti/precinct-charter)（[ADR 0007](https://github.com/yiyiSmallti/precinct-charter/blob/main/docs/adr/0007-plugin-runtimes-pi-and-codex.md)）。
 
-本仓库构建 Alcove 个人工作区的四个可选运行时插件，适用于 macOS arm64/Intel 与 Windows x64。运行时分别为 `@precinct/pi`（`pi`）、`@precinct/codex`（`codex`）、`@precinct/claude-code`（`claude-code`）和 `@precinct/dsh`（`dsh`）。
+本仓库构建 Alcove 个人工作区的四个运行时插件，适用于 macOS arm64/Intel 与 Windows x64。运行时分别为 `@precinct/pi`（`pi`）、`@precinct/codex`（`codex`）、`@precinct/claude-code`（`claude-code`）和 `@precinct/dsh`（`dsh`）。按 [ADR 0009](https://github.com/yiyiSmallti/precinct-charter/blob/main/docs/adr/0009-alcove-without-dsh.md)，Alcove 0.1.8 起随安装包预装 dsh、pi、codex 三个插件，可在插件列表里停用或卸载；claude-code 需要另外安装。
 
 ## 结构
 
@@ -11,7 +11,7 @@ Precinct 系列组件之一，总览与跨项目协议见 [precinct-charter](htt
 
 ## dsh 运行时
 
-在个人工作区的 dsh 设置页可选择下载锁定版本，或填写本机 dsh 命令路径。本机命令须满足 `>=0.2.1-rc.5 <0.2.2`，包括 `0.2.1-rc.5` 和 `0.2.1`。首次离线使用需要预先安装兼容的本机命令。目前发布清单尚无 dsh 归档，正式发布并填写各平台 SHA-256 后即可托管下载。
+在个人工作区的 dsh 设置页可选择下载锁定版本，或填写本机 dsh 命令路径。本机命令须满足 `>=0.2.1-rc.5 <0.2.2`，包括 `0.2.1-rc.5` 和 `0.2.1`。首次离线使用需要预先安装兼容的本机命令。托管下载的归档发布在本仓库的 `dsh-v*` Release（当前 [`dsh-v0.2.1-rc.5`](https://github.com/yiyiSmallti/precinct-runtimes/releases/tag/dsh-v0.2.1-rc.5)，含 darwin-arm64、darwin-amd64、windows-amd64），`releases.json` 以 `tree: true` 和相对 `entry` 锁定各平台归档的 SHA-256。
 
 dsh 沿用 `<数据目录>/dsh` 中的会话和 profile。启动时将插件自带的 bridge 及工作区启用的兼容 Cordis bundle 复制进 profile，保留旧会话和已有的 node_modules。插件使用 Alcove 随附的 Node，无需安装 pnpm。首版仅支持自包含 bundle；dsh 不支持组织工作区及通过 `ALCOVE_MCP_CONFIG` 提供的插件 MCP。
 
