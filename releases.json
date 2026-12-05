@@ -44,5 +44,31 @@
         "member": "codex-x86_64-pc-windows-msvc.exe"
       }
     }
+  },
+  "dsh": {
+    "version": "0.2.1-rc.5",
+    "assets": {
+      "darwin-arm64": {
+        "url": "https://github.com/yiyiSmallti/precinct-runtimes/releases/download/dsh-v0.2.1-rc.5/dsh-0.2.1-rc.5-darwin-arm64.tar.gz",
+        "sha256": "dc0e514d733085b37750c605838f3cb9548b9dd08119bfba9a97d70f68341fd2",
+        "format": "tar.gz",
+        "tree": true,
+        "entry": "dsh/node_modules/@deepseek-ai/dsh/lib/bin.js"
+      },
+      "darwin-amd64": {
+        "url": "https://github.com/yiyiSmallti/precinct-runtimes/releases/download/dsh-v0.2.1-rc.5/dsh-0.2.1-rc.5-darwin-amd64.tar.gz",
+        "sha256": "36f3bec045c0b8b4395e788ef0673c5bb47e91f7009b7802918f43ddad82597d",
+        "format": "tar.gz",
+        "tree": true,
+        "entry": "dsh/node_modules/@deepseek-ai/dsh/lib/bin.js"
+      },
+      "windows-amd64": {
+        "url": "https://github.com/yiyiSmallti/precinct-runtimes/releases/download/dsh-v0.2.1-rc.5/dsh-0.2.1-rc.5-windows-amd64.zip",
+        "sha256": "5aec7dbca71588a17d6ffd8b5c2f32d288f4aa7a0f8c307d0f664c3489a89cd5",
+        "format": "zip",
+        "tree": true,
+        "entry": "dsh/node_modules/@deepseek-ai/dsh/lib/bin.js"
+      }
+    }
   }
 }
