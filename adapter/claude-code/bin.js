@@ -398,15 +398,23 @@ function finishTurn (s) {
 // releaseProc ends a session's idle claude process and waits until it is
 // gone, so no two processes hold the claude session at once.
 async function releaseProc (s) {
+  while (s.releasing) await s.releasing
   const proc = s.proc
   if (!proc) return
   s.proc = null
   if (proc.exitCode !== null || proc.signalCode !== null) return
-  const gone = once(proc, 'close').catch(() => {})
-  try { proc.kill('SIGTERM') } catch {}
-  const timer = setTimeout(() => { try { proc.kill('SIGKILL') } catch {} }, 3000)
-  await gone
-  clearTimeout(timer)
+  s.releasing = (async () => {
+    const gone = once(proc, 'close').catch(() => {})
+    try { proc.kill('SIGTERM') } catch {}
+    const timer = setTimeout(() => { try { proc.kill('SIGKILL') } catch {} }, 3000)
+    await gone
+    clearTimeout(timer)
+  })()
+  try {
+    await s.releasing
+  } finally {
+    s.releasing = null
+  }
 }
 
 function getOrCreateSession (sid) {
@@ -589,6 +597,8 @@ async function drainQueue (s) {
         s.titled = true
         emitDurable(s, 'session/title', { title: item.text.trim().split('\n')[0].slice(0, 60) })
       }
+      // A release under way ends its process first: never two at once.
+      while (s.releasing) await s.releasing
       if (!s.proc) {
         await spawnClaude(s)
       }
@@ -654,11 +664,12 @@ const sdk = createSdkServer({
             if (s.running) {
               throw Object.assign(new Error(`session busy: ${sid}`), { code: -32002 })
             }
-            await releaseProc(s)
+            // The new id first: a prompt waiting on the release spawns with it.
             s.claudeSessionId = agent
             s.titled = true
             sessionMap[sid] = agent
             saveSessionMap(sessionMap)
+            await releaseProc(s)
           }
           return { sessionId: sid, agentSessionId: agent }
         }

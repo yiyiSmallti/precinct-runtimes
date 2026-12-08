@@ -693,7 +693,7 @@ async function unloadThread (s) {
   }
 }
 
-async function ensureSessionThread (s) {
+async function ensureSessionThread (s, { strict = false } = {}) {
   const { providerName } = await ensureAppServer()
   const devInstructions = NATIVE ? undefined : buildDeveloperInstructions(s.cwd)
   await s.mcp.list()
@@ -714,7 +714,9 @@ async function ensureSessionThread (s) {
       s.threadLoaded = true
       threadToSession.set(tid, s.id)
       return tid
-    } catch {
+    } catch (err) {
+      // An explicit thread (a hand-over) is that thread or an error.
+      if (strict) throw err
       // If thread file was cleared, start a fresh thread below.
       s.threadId = null
     }
@@ -808,20 +810,40 @@ const sdk = createSdkServer({
         const agent = typeof params.agentSessionId === 'string' ? params.agentSessionId : ''
         if (sid && agent) {
           const s = getOrCreateSession(sid)
+          const owner = threadToSession.get(agent)
+          if (owner && owner !== sid) {
+            // Another session runs this thread: its events would go astray.
+            const o = sessions.get(owner)
+            if (o && (o.running || o.queue.length > 0)) {
+              throw Object.assign(new Error(`thread busy in session ${owner}`), { code: -32002 })
+            }
+            if (o) await unloadThread(o)
+          }
           if (s.threadId !== agent) {
-            if (s.running) {
+            if (s.running || s.queue.length > 0) {
               throw Object.assign(new Error(`session busy: ${sid}`), { code: -32002 })
             }
             await unloadThread(s)
+            const prev = s.threadId
             s.threadId = agent
+            try {
+              // The handed thread or an error, never a fresh one.
+              if (await ensureSessionThread(s, { strict: true }) !== agent) throw new Error('resumed another thread')
+            } catch (err) {
+              s.threadId = prev
+              s.threadLoaded = false
+              throw Object.assign(new Error(`thread not resumable: ${agent}: ${err?.message ?? err}`), { code: -32004 })
+            }
+            if (owner && owner !== sid && sessions.get(owner)) {
+              // The other session no longer runs it.
+              sessions.get(owner).threadId = null
+              delete sessionMap[owner]
+            }
             s.titled = true
             sessionMap[sid] = agent
             saveSessionMap(sessionMap)
-          }
-          // Not a fresh thread in its place: the handed thread or an error.
-          const tid = await ensureSessionThread(s)
-          if (tid !== agent) {
-            throw Object.assign(new Error(`thread not resumable: ${agent}`), { code: -32004 })
+          } else {
+            await ensureSessionThread(s, { strict: true })
           }
           return { sessionId: sid, agentSessionId: agent }
         }

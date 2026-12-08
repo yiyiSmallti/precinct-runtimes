@@ -698,9 +698,12 @@ await scenario('接手：session/resume{agentSessionId} 接上给的 claude 会�
   // Which claude session it runs, asked without handing one.
   assert.deepEqual(await drv.call('session/resume', { sessionId: 's' }), { sessionId: 's', agentSessionId: 'term-claude-1' })
   // Let go: the process ends before the answer.
-  await drv.call('session/release', { sessionId: 's' })
+  // A prompt right behind the release waits for the process to end.
+  const released = drv.call('session/release', { sessionId: 's' })
+  const third_ = prompt('s', 'three')
+  await released
   assert(entries().some(e => e.kind === 'exit' && e.pid === second.pid), 'session/release answered while claude still ran')
-  await prompt('s', 'three')
+  await third_
   await wait('s')
   const third = entries().filter(e => e.kind === 'spawn')[2]
   assert.equal(third?.argv[third.argv.indexOf('--resume') + 1], 'term-claude-1')
