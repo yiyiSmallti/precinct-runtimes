@@ -65,6 +65,8 @@ async function gateCase (name, versionOutput, wantNative, fresh = false) {
 // both the managed-source binary (via prefs) and the PATH candidate.
 await gateCase('受支持版本 0.173.0：登记 codex-native（mode native、readOnly、--native）', 'codex-cli 0.173.0', true)
 await gateCase('受支持版本 0.172.x：登记 codex-native', '0.172.1', true)
+await gateCase('受支持版本 0.174.0（C4 真实运行验证过）：登记 codex-native', 'codex-cli 0.174.0', true)
+await gateCase('不受支持版本 0.175.0：不登记 codex-native', 'codex-cli 0.175.0', false)
 await gateCase('不受支持版本 0.170.0：不登记 codex-native', 'codex-cli 0.170.0', false)
 
 await gateCase('默认配置且未安装托管版本：独立登记 codex-native', 'codex-cli 0.173.0', true, true)
