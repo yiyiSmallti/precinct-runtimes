@@ -787,6 +787,49 @@ async function drainQueue (s) {
   }
 }
 
+// adoptThread hands session sid the Codex thread agent (ADR 0011/0014):
+// that thread or an error, never a fresh one; a thread another session is
+// at work on is refused, an idle one taken from it.
+let adoptions = Promise.resolve()
+async function adoptThread (sid, agent) {
+  const s = getOrCreateSession(sid)
+  const owner = threadToSession.get(agent)
+  const o = owner && owner !== sid ? sessions.get(owner) : null
+  const owned = o && o.threadId === agent // not a stale reverse mapping
+  if (owned && (o.running || o.queue.length > 0)) {
+    // Its events would go astray.
+    throw Object.assign(new Error(`thread busy in session ${owner}`), { code: -32002 })
+  }
+  if (s.threadId === agent) {
+    await ensureSessionThread(s, { strict: true })
+    return { sessionId: sid, agentSessionId: agent }
+  }
+  if (s.running || s.queue.length > 0) {
+    throw Object.assign(new Error(`session busy: ${sid}`), { code: -32002 })
+  }
+  if (owned) await unloadThread(o)
+  await unloadThread(s)
+  const prev = s.threadId
+  s.threadId = agent
+  try {
+    if (await ensureSessionThread(s, { strict: true }) !== agent) throw new Error('resumed another thread')
+  } catch (err) {
+    s.threadId = prev
+    s.threadLoaded = false
+    throw Object.assign(new Error(`thread not resumable: ${agent}: ${err?.message ?? err}`), { code: -32004 })
+  }
+  if (prev && threadToSession.get(prev) === sid) threadToSession.delete(prev)
+  if (owned) {
+    // The other session no longer runs it.
+    o.threadId = null
+    delete sessionMap[owner]
+  }
+  s.titled = true
+  sessionMap[sid] = agent
+  saveSessionMap(sessionMap)
+  return { sessionId: sid, agentSessionId: agent }
+}
+
 const sdk = createSdkServer({
   async onRequest (method, params) {
     switch (method) {
@@ -809,43 +852,10 @@ const sdk = createSdkServer({
         const sid = String(params.sessionId || '')
         const agent = typeof params.agentSessionId === 'string' ? params.agentSessionId : ''
         if (sid && agent) {
-          const s = getOrCreateSession(sid)
-          const owner = threadToSession.get(agent)
-          if (owner && owner !== sid) {
-            // Another session runs this thread: its events would go astray.
-            const o = sessions.get(owner)
-            if (o && (o.running || o.queue.length > 0)) {
-              throw Object.assign(new Error(`thread busy in session ${owner}`), { code: -32002 })
-            }
-            if (o) await unloadThread(o)
-          }
-          if (s.threadId !== agent) {
-            if (s.running || s.queue.length > 0) {
-              throw Object.assign(new Error(`session busy: ${sid}`), { code: -32002 })
-            }
-            await unloadThread(s)
-            const prev = s.threadId
-            s.threadId = agent
-            try {
-              // The handed thread or an error, never a fresh one.
-              if (await ensureSessionThread(s, { strict: true }) !== agent) throw new Error('resumed another thread')
-            } catch (err) {
-              s.threadId = prev
-              s.threadLoaded = false
-              throw Object.assign(new Error(`thread not resumable: ${agent}: ${err?.message ?? err}`), { code: -32004 })
-            }
-            if (owner && owner !== sid && sessions.get(owner)) {
-              // The other session no longer runs it.
-              sessions.get(owner).threadId = null
-              delete sessionMap[owner]
-            }
-            s.titled = true
-            sessionMap[sid] = agent
-            saveSessionMap(sessionMap)
-          } else {
-            await ensureSessionThread(s, { strict: true })
-          }
-          return { sessionId: sid, agentSessionId: agent }
+          // One adoption at a time: two must not both take the thread.
+          const turn = adoptions.then(() => adoptThread(sid, agent))
+          adoptions = turn.catch(() => {})
+          return await turn
         }
         if (!sid || !sessionMap[sid]) {
           throw Object.assign(new Error(`session not found: ${sid}`), { code: -32004 })
