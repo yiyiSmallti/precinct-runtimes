@@ -13,7 +13,9 @@ import readline from 'node:readline'
 
 const logPath = process.env.FAKE_CLAUDE_LOG || ''
 const behavior = process.env.FAKE_CLAUDE_BEHAVIOR || 'perm'
-const sessionId = 'claude-fake-' + Math.random().toString(16).slice(2, 10)
+const resumeAt = process.argv.indexOf('--resume')
+// A resumed session keeps its id, as claude's does.
+const sessionId = resumeAt > 0 ? process.argv[resumeAt + 1] : 'claude-fake-' + Math.random().toString(16).slice(2, 10)
 
 function log (obj) {
   if (!logPath) return
@@ -27,6 +29,8 @@ function argAfter (flag) {
 }
 log({
   kind: 'spawn',
+  pid: process.pid,
+  at: Date.now(),
   argv,
   env: {
     CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR ?? null,
@@ -107,6 +111,9 @@ if (argv.includes('--version')) {
   process.exit(0)
 }
 
+process.on('exit', () => log({ kind: 'exit', pid: process.pid, at: Date.now() }))
+// Ended by a signal, as the adapter ends it: still noted.
+if (behavior !== 'replace') process.on('SIGTERM', () => process.exit(0))
 emit({ type: 'system', subtype: 'init', session_id: sessionId })
 
 let turn = 0

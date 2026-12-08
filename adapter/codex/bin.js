@@ -682,6 +682,17 @@ function setStatus (s, status) {
   }
 }
 
+// unloadThread lets the app server drop a session's loaded thread.
+async function unloadThread (s) {
+  if (!s.threadId || !s.threadLoaded) return
+  s.threadLoaded = false
+  try {
+    await callCodex('thread/unsubscribe', { threadId: s.threadId })
+  } catch {
+    // An app server without it keeps the thread; it is resumed anew.
+  }
+}
+
 async function ensureSessionThread (s) {
   const { providerName } = await ensureAppServer()
   const devInstructions = NATIVE ? undefined : buildDeveloperInstructions(s.cwd)
@@ -789,13 +800,51 @@ const sdk = createSdkServer({
         }
       }
       case 'session/resume': {
+        // agentSessionId (optional) hands this session a Codex thread the
+        // user ran elsewhere — a terminal session turned into a task (ADR
+        // 0014 决定 6) — and the answer tells which thread it runs, so the
+        // host can open it in a terminal (ADR 0011).
         const sid = String(params.sessionId || '')
+        const agent = typeof params.agentSessionId === 'string' ? params.agentSessionId : ''
+        if (sid && agent) {
+          const s = getOrCreateSession(sid)
+          if (s.threadId !== agent) {
+            if (s.running) {
+              throw Object.assign(new Error(`session busy: ${sid}`), { code: -32002 })
+            }
+            await unloadThread(s)
+            s.threadId = agent
+            s.titled = true
+            sessionMap[sid] = agent
+            saveSessionMap(sessionMap)
+          }
+          // Not a fresh thread in its place: the handed thread or an error.
+          const tid = await ensureSessionThread(s)
+          if (tid !== agent) {
+            throw Object.assign(new Error(`thread not resumable: ${agent}`), { code: -32004 })
+          }
+          return { sessionId: sid, agentSessionId: agent }
+        }
         if (!sid || !sessionMap[sid]) {
           throw Object.assign(new Error(`session not found: ${sid}`), { code: -32004 })
         }
         const s = getOrCreateSession(sid)
         await ensureSessionThread(s)
-        return { sessionId: sid }
+        return { sessionId: sid, agentSessionId: s.threadId }
+      }
+      case 'session/release': {
+        // Lets go of the thread (unloaded from the app server) so the user
+        // can resume it in a terminal; the next prompt resumes it again,
+        // reading what the terminal added.
+        const sid = String(params.sessionId || '')
+        const s = sessions.get(sid)
+        if (s) {
+          if (s.running || s.queue.length > 0) {
+            throw Object.assign(new Error(`session busy: ${sid}`), { code: -32002 })
+          }
+          await unloadThread(s)
+        }
+        return {}
       }
       case 'session/working-directory/set': {
         const sid = String(params.sessionId || '')
