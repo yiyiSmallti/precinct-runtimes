@@ -37,6 +37,7 @@ log({
     hasAnthropicApiKey: Boolean(process.env.ANTHROPIC_API_KEY),
     ANTHROPIC_BASE_URL: process.env.ANTHROPIC_BASE_URL ?? null,
     ALCOVE_READ_ONLY: process.env.ALCOVE_READ_ONLY ?? null,
+    CLAUDE_CODE_DISABLE_BACKGROUND_TASKS: process.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS ?? null,
     hasSoul: Boolean(process.env.ALCOVE_SOUL_FILE),
     hasPersonalHome: Boolean(process.env.ALCOVE_PERSONAL_HOME)
   },

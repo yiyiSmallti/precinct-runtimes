@@ -307,6 +307,8 @@ function cleanup (res, bridge) {
       }
       // both: mcp-config inside the adapter state dir, never ~/.claude
       for (const sp of [mspawn, nspawn]) {
+        // A turn ends at its result: nothing may go on in the background past it.
+        if (sp.env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS !== '1') throw new Error('background tasks not disabled')
         const mi = sp.argv.indexOf('--mcp-config')
         if (mi < 0) throw new Error('missing --mcp-config')
         if (sp.argv[mi + 1].includes('.claude')) throw new Error('mcp config inside .claude: ' + sp.argv[mi + 1])
@@ -314,7 +316,7 @@ function cleanup (res, bridge) {
       }
     }
   } catch (e) { err = e }
-  report.step('托管 vs 本机：SOUL/模型/CLAUDE_CONFIG_DIR 只在托管；mcp-config 都在状态目录', err, '')
+  report.step('托管 vs 本机：SOUL/模型/CLAUDE_CONFIG_DIR 只在托管；mcp-config 都在状态目录；两种都关掉后台任务', err, '')
   cleanup(managed)
   cleanup(nat)
 }

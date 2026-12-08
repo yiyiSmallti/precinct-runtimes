@@ -348,6 +348,9 @@ async function spawnClaude (s) {
   } else {
     env = await prepareManagedEnv()
   }
+  // A turn ends at its result: a subagent or shell command left running in the background would finish in a turn of
+  // its own that no prompt waits for, and the host would never hear its outcome. Both modes keep them in the foreground.
+  env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = '1'
   const token = randomBytes(24).toString('hex')
   const configPath = writeMcpConfig(token)
   let proc
