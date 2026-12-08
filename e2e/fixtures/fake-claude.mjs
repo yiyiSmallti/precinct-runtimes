@@ -134,6 +134,7 @@ rl.on('line', async (line) => {
   if (msg.type !== 'user') return
   const text = typeof msg.message?.content === 'string' ? msg.message.content : ''
   turn++
+  log({ kind: 'input', text })
   if (behavior === 'replace' && text === 'hold') {
     fs.writeFileSync(process.env.FAKE_REPLACEMENT_READY, '')
     while (!fs.existsSync(process.env.FAKE_RELEASE_TURN)) await delay(10)

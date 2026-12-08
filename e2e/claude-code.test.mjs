@@ -135,7 +135,7 @@ function readLog (logPath) {
   return fs.readFileSync(logPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
 }
 
-async function runTurnScenario (name, { outcome, drop, readOnly = false, native = false, behavior = 'perm', bridgeOff = false }) {
+async function runTurnScenario (name, { outcome, drop, readOnly = false, native = false, behavior = 'perm', bridgeOff = false, extraEnv = {}, prompt = 'hello' }) {
   const work = tmpdir('claude-e2e-')
   const binDir = path.join(work, 'bin')
   fs.mkdirSync(binDir)
@@ -161,11 +161,12 @@ async function runTurnScenario (name, { outcome, drop, readOnly = false, native 
     env.ALCOVE_BRIDGE_HOST_TOKEN = 'tok'
   }
   if (readOnly) env.ALCOVE_READ_ONLY = '1'
+  Object.assign(env, typeof extraEnv === 'function' ? extraEnv(work) : extraEnv)
   const drv = driveAdapter({ env, args: native ? ['--native'] : [] })
   let err = null
   try {
     await drv.call('initialize', { cwd: work, provider: 'anthropic', model: 'claude-test' })
-    await drv.call('session/prompt', { sessionId: 's1', contentBlocks: [{ type: 'text', text: 'hello' }] })
+    await drv.call('session/prompt', { sessionId: 's1', contentBlocks: [{ type: 'text', text: prompt }] })
     await drv.call('session/wait', { sessionId: 's1' })
     // let the close/result settle
     await new Promise((r) => setTimeout(r, 300))
@@ -316,6 +317,41 @@ function cleanup (res, bridge) {
   report.step('托管 vs 本机：SOUL/模型/CLAUDE_CONFIG_DIR 只在托管；mcp-config 都在状态目录', err, '')
   cleanup(managed)
   cleanup(nat)
+}
+
+// --- 6b. native + a plugin's skills (ADR 0011 C4: pstack for a coding task) -------
+// Fails if: the package is not readable (--add-dir) or is writable; `/name` is not loaded into the turn in native mode;
+// the skill's absolute folder is not given (relative paths in it would not resolve).
+{
+  let pkg = ''
+  const res = await runTurnScenario('native-pstack', {
+    outcome: 'allowed-once', native: true, prompt: '/poteto-mode 给 greet 加名字参数',
+    extraEnv: (work) => {
+      pkg = path.join(work, 'pkg', 'pstack')
+      fs.mkdirSync(path.join(pkg, 'skills', 'poteto-mode'), { recursive: true })
+      fs.writeFileSync(path.join(pkg, 'skills', 'poteto-mode', 'SKILL.md'), '---\nname: poteto-mode\ndescription: d\n---\nPOTETO BODY see playbooks/feature.md\n')
+      return { ALCOVE_PLUGIN_SKILL_DIRS: path.join(pkg, 'skills'), ALCOVE_PLUGIN_READ_DIRS: pkg }
+    }
+  })
+  let err = res.err
+  try {
+    if (err) throw err
+    const sp = res.entries.find((e) => e.kind === 'spawn')
+    const ai = sp.argv.indexOf('--add-dir')
+    if (ai < 0 || sp.argv[ai + 1] !== pkg) throw new Error('no --add-dir for the package: ' + sp.argv.join(' '))
+    const di = sp.argv.indexOf('--disallowedTools')
+    const denied = di < 0 ? [] : sp.argv.slice(di + 1, di + 4)
+    for (const tool of ['Edit', 'Write', 'NotebookEdit']) {
+      if (!denied.includes(`${tool}(/${pkg}/**)`)) throw new Error(`package not denied for ${tool}: ${denied.join(' ')}`)
+    }
+    if (sp.argv.includes('--append-system-prompt')) throw new Error('native got a system prompt')
+    const input = res.entries.find((e) => e.kind === 'input')?.text || ''
+    if (!input.startsWith('/poteto-mode ')) throw new Error('the request text changed: ' + input.slice(0, 80))
+    if (!input.includes('<skill_content name="poteto-mode">') || !input.includes('POTETO BODY')) throw new Error('skill not loaded into the turn')
+    if (!input.includes(`Base directory for this skill: ${path.join(pkg, 'skills', 'poteto-mode')}`)) throw new Error('no absolute skill folder')
+  } catch (e) { err = e }
+  report.step('本机模式 + 插件技能（pstack）：包目录 --add-dir 可读、Edit/Write/NotebookEdit 被禁，/poteto-mode 带技能正文和绝对目录进这一轮', err, '')
+  cleanup(res)
 }
 
 // --- 7. converter bearer rejection ------------------------------------------
