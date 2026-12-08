@@ -395,6 +395,28 @@ function finishTurn (s) {
   finish?.()
 }
 
+// releaseProc ends a session's idle claude process and waits until it is
+// gone, so no two processes hold the claude session at once.
+async function releaseProc (s) {
+  while (s.releasing) await s.releasing
+  const proc = s.proc
+  if (!proc) return
+  s.proc = null
+  if (proc.exitCode !== null || proc.signalCode !== null) return
+  s.releasing = (async () => {
+    const gone = once(proc, 'close').catch(() => {})
+    try { proc.kill('SIGTERM') } catch {}
+    const timer = setTimeout(() => { try { proc.kill('SIGKILL') } catch {} }, 3000)
+    await gone
+    clearTimeout(timer)
+  })()
+  try {
+    await s.releasing
+  } finally {
+    s.releasing = null
+  }
+}
+
 function getOrCreateSession (sid) {
   let s = sessions.get(sid)
   if (!s) {
@@ -575,6 +597,8 @@ async function drainQueue (s) {
         s.titled = true
         emitDurable(s, 'session/title', { title: item.text.trim().split('\n')[0].slice(0, 60) })
       }
+      // A release under way ends its process first: never two at once.
+      while (s.releasing) await s.releasing
       if (!s.proc) {
         await spawnClaude(s)
       }
@@ -628,12 +652,45 @@ const sdk = createSdkServer({
         }
       }
       case 'session/resume': {
+        // agentSessionId (optional) hands this session a claude session
+        // the user ran elsewhere — a terminal session turned into a task
+        // (ADR 0014 决定 6) — and the answer tells which claude session it
+        // runs, so the host can open it in a terminal (ADR 0011).
         const sid = String(params.sessionId || '')
+        const agent = typeof params.agentSessionId === 'string' ? params.agentSessionId : ''
+        if (sid && agent) {
+          const s = getOrCreateSession(sid)
+          if (s.claudeSessionId !== agent) {
+            if (s.running) {
+              throw Object.assign(new Error(`session busy: ${sid}`), { code: -32002 })
+            }
+            // The new id first: a prompt waiting on the release spawns with it.
+            s.claudeSessionId = agent
+            s.titled = true
+            sessionMap[sid] = agent
+            saveSessionMap(sessionMap)
+            await releaseProc(s)
+          }
+          return { sessionId: sid, agentSessionId: agent }
+        }
         if (!sid || !sessionMap[sid]) {
           throw Object.assign(new Error(`session not found: ${sid}`), { code: -32004 })
         }
-        getOrCreateSession(sid)
-        return { sessionId: sid }
+        const s = getOrCreateSession(sid)
+        return { sessionId: sid, agentSessionId: s.claudeSessionId || sessionMap[sid] }
+      }
+      case 'session/release': {
+        // Lets go of the claude session (its process ends) so the user can
+        // resume it in a terminal; the next prompt resumes it again.
+        const sid = String(params.sessionId || '')
+        const s = sessions.get(sid)
+        if (s) {
+          if (s.running || s.queue.length > 0) {
+            throw Object.assign(new Error(`session busy: ${sid}`), { code: -32002 })
+          }
+          await releaseProc(s)
+        }
+        return {}
       }
       case 'session/working-directory/set': {
         const sid = String(params.sessionId || '')

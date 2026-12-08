@@ -12,6 +12,11 @@
 //     inherited credentials, or leaves its private launch config behind.
 //  7. replacing the Claude process re-reads the host config, or managed
 //     read-only/native mode loads Alcove plugins.
+//  9. a hand-over (ADR 0011/0014): session/resume with agentSessionId runs
+//     another claude session than the one handed, keeps the old process
+//     alive next to the new one, or does not say which it runs;
+//     session/release leaves the claude process running while the user
+//     resumes the session in a terminal.
 //  8. a Claude session exposing plugin tools can start or resume a subagent,
 //     fork a skill, or start a workflow that inherits those tools, or these
 //     paths are disabled in sessions without plugin tools.
@@ -673,6 +678,42 @@ for (const [name, env, args] of [
     })
   })
 }
+
+await scenario('接手：session/resume{agentSessionId} 接上给的 claude 会话并告知；session/release 结束进程，下一轮再 --resume', 'plain', async ({ start, state, entries }) => {
+  const { drv, prompt, wait } = await start({}, 'anthropic', ['--native'])
+  await prompt('s', 'one')
+  await wait('s')
+  const first = entries().filter(e => e.kind === 'spawn')
+  assert.equal(first.length, 1)
+  assert(!first[0].argv.includes('--resume'), 'a new session resumed something')
+  // A terminal session's claude session handed to this task.
+  const res = await drv.call('session/resume', { sessionId: 's', agentSessionId: 'term-claude-1' })
+  assert.deepEqual(res, { sessionId: 's', agentSessionId: 'term-claude-1' })
+  assert.equal(JSON.parse(fs.readFileSync(path.join(state, 'session-map.json'), 'utf8')).s, 'term-claude-1')
+  assert(entries().some(e => e.kind === 'exit' && e.pid === first[0].pid), 'the old claude process still runs after the hand-over')
+  await prompt('s', 'two')
+  await wait('s')
+  const second = entries().filter(e => e.kind === 'spawn')[1]
+  assert.equal(second?.argv[second.argv.indexOf('--resume') + 1], 'term-claude-1')
+  // Which claude session it runs, asked without handing one.
+  assert.deepEqual(await drv.call('session/resume', { sessionId: 's' }), { sessionId: 's', agentSessionId: 'term-claude-1' })
+  // Let go: the process ends before the answer.
+  // A prompt right behind the release waits for the process to end.
+  const released = drv.call('session/release', { sessionId: 's' })
+  const third_ = prompt('s', 'three')
+  await released
+  assert(entries().some(e => e.kind === 'exit' && e.pid === second.pid), 'session/release answered while claude still ran')
+  await third_
+  await wait('s')
+  const third = entries().filter(e => e.kind === 'spawn')[2]
+  assert.equal(third?.argv[third.argv.indexOf('--resume') + 1], 'term-claude-1')
+  // Never two at once: each spawn after the previous exit.
+  const exits = entries().filter(e => e.kind === 'exit')
+  for (const [prev, next] of [[first[0], second], [second, third]]) {
+    const ended = exits.find(e => e.pid === prev.pid)
+    assert(ended && ended.at <= next.at, `process ${next.pid} started before ${prev.pid} ended`)
+  }
+})
 
 report.write(`node ${process.version} · ${process.platform}/${process.arch} · ${new Date().toISOString()}`)
 process.exit(report.failures ? 1 : 0)

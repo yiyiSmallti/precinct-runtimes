@@ -1,6 +1,6 @@
 # claude-code
 
-node v24.22.1 · darwin/arm64 · 2026-12-04T14:38:28.194Z
+node v24.22.1 · darwin/arm64 · 2026-12-08T09:16:00.150Z
 
 | 步骤 | 结果 | 说明 |
 | --- | --- | --- |
@@ -19,3 +19,4 @@ node v24.22.1 · darwin/arm64 · 2026-12-04T14:38:28.194Z
 | 插件 MCP 合并、隔离环境、保留工作目录和参数，重启 Claude 后继续使用已读配置 | PASS |  |
 | 只读 Claude 仅使用内置 alcove 服务器，不加载 Alcove 插件 MCP | PASS |  |
 | 本机 Claude 仅使用内置 alcove 服务器，不加载 Alcove 插件 MCP | PASS |  |
+| 接手：session/resume{agentSessionId} 接上给的 claude 会话并告知；session/release 结束进程，下一轮再 --resume | PASS |  |
