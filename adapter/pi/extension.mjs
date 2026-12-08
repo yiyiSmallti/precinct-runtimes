@@ -229,7 +229,26 @@ export default async function alcovePiExtension (pi) {
         (event.toolName === 'write' || event.toolName === 'edit' || event.toolName === 'bash' || event.toolName === 'powershell')) {
       return { block: true, reason: '\u5de5\u4f5c\u533a\u5904\u4e8e\u53ea\u8bfb\u671f\u95f4\uff0c\u8fd9\u4e2a\u5de5\u5177\u88ab\u7981\u7528' }
     }
+    // The task's tier (ADR 0018): full asks nothing; ask asks for every
+    // write and command, inside the workspace too; workspace (the default)
+    // only for what goes beyond it.
+    const tier = process.env.ALCOVE_PERMISSION || 'workspace'
+    if (tier === 'full') return
     const cwd = ctx.cwd || process.cwd()
+    if (tier === 'ask' && ['write', 'edit', 'bash', 'powershell'].includes(event.toolName)) {
+      if (!ipc) return { block: true, reason: 'This task confirms every step, and Alcove cannot be asked.' }
+      const what = event.toolName === 'bash' || event.toolName === 'powershell'
+        ? String(event.input?.command || '').slice(0, 200)
+        : path.resolve(cwd, event.input?.path || event.input?.file_path || '')
+      const res = await ipc.call('approval.ask', {
+        toolName: event.toolName,
+        callId: event.toolCallId,
+        reason: `${event.toolName}: ${what}`,
+        displayReason: { zh: `允许 ${event.toolName}？\n${what}`, en: `Allow ${event.toolName}?\n${what}` }
+      }, ctx.signal)
+      if (res?.outcome !== 'allowed-once') return { block: true, reason: `User ${res?.outcome || 'rejected'} ${event.toolName}.` }
+      return
+    }
     if (event.toolName === 'write' || event.toolName === 'edit') {
       const rawTarget = event.input?.path || event.input?.file_path || ''
       if (rawTarget && !isInsideWorkspace(cwd, rawTarget)) {

@@ -34,6 +34,10 @@ import { startMessagesProxy } from './messages-proxy.js'
 
 const NATIVE = process.argv.includes('--native')
 const READ_ONLY = Boolean(process.env.ALCOVE_READ_ONLY)
+// The task's tier (ADR 0018). Claude Code's default mode already asks for
+// every edit and command through the permission tool, which is both ask and
+// the workspace tier here; full bypasses it.
+const PERMISSION = READ_ONLY ? 'read-only' : (process.env.ALCOVE_PERMISSION || 'workspace')
 const hostMcpServers = readMcpConfig()
 const pluginMcpServers = NATIVE || READ_ONLY
   ? []
@@ -313,6 +317,7 @@ function sessionArgs (s, mcpConfigPath) {
     }
   }
   if (READ_ONLY) args.push('--disallowedTools', 'Edit', 'Write', 'NotebookEdit', 'Bash')
+  if (PERMISSION === 'full') args.push('--permission-mode', 'bypassPermissions')
   // Claude's subagents inherit the CLI's MCP servers and cannot be filtered
   // per server; they keep plugin tools rather than losing subagents and
   // skills altogether (Charter protocols, 插件 MCP 与宿主调用).
