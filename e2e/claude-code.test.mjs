@@ -320,7 +320,7 @@ function cleanup (res, bridge) {
 }
 
 // --- 6b. native + a plugin's skills (ADR 0011 C4: pstack for a coding task) -------
-// Fails if: the package is not readable (--add-dir) or is writable; `/name` is not loaded into the turn in native mode;
+// Fails if: the package is not readable (--add-dir) or is writable (by the file tools, or by sandboxed shell commands); `/name` is not loaded into the turn in native mode;
 // the skill's absolute folder is not given (relative paths in it would not resolve).
 {
   let pkg = ''
@@ -344,13 +344,17 @@ function cleanup (res, bridge) {
     for (const tool of ['Edit', 'Write', 'NotebookEdit']) {
       if (!denied.includes(`${tool}(/${pkg}/**)`)) throw new Error(`package not denied for ${tool}: ${denied.join(' ')}`)
     }
+    const si = sp.argv.indexOf('--settings')
+    const settings = si < 0 ? {} : JSON.parse(sp.argv[si + 1])
+    if (!settings.sandbox?.filesystem?.denyWrite?.includes(pkg)) throw new Error('package not denied to sandboxed shell commands: ' + sp.argv.join(' '))
+    if ('enabled' in settings.sandbox) throw new Error('the adapter changed whether the sandbox is on')
     if (sp.argv.includes('--append-system-prompt')) throw new Error('native got a system prompt')
     const input = res.entries.find((e) => e.kind === 'input')?.text || ''
     if (!input.startsWith('/poteto-mode ')) throw new Error('the request text changed: ' + input.slice(0, 80))
     if (!input.includes('<skill_content name="poteto-mode">') || !input.includes('POTETO BODY')) throw new Error('skill not loaded into the turn')
     if (!input.includes(`Base directory for this skill: ${path.join(pkg, 'skills', 'poteto-mode')}`)) throw new Error('no absolute skill folder')
   } catch (e) { err = e }
-  report.step('本机模式 + 插件技能（pstack）：包目录 --add-dir 可读、Edit/Write/NotebookEdit 被禁，/poteto-mode 带技能正文和绝对目录进这一轮', err, '')
+  report.step('本机模式 + 插件技能（pstack）：包目录 --add-dir 可读、Edit/Write/NotebookEdit 被禁、沙盒 denyWrite 挡住 shell 写入，/poteto-mode 带技能正文和绝对目录进这一轮', err, '')
   cleanup(res)
 }
 

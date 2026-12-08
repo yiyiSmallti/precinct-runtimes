@@ -325,6 +325,10 @@ function sessionArgs (s, mcpConfigPath) {
   const denied = READ_ONLY ? ['Edit', 'Write', 'NotebookEdit', 'Bash'] : []
   for (const dir of readDirs) denied.push(`Edit(/${dir}/**)`, `Write(/${dir}/**)`, `NotebookEdit(/${dir}/**)`)
   if (denied.length) args.push('--disallowedTools', ...denied)
+  // The tool rules do not reach shell commands: with Claude's Bash sandbox on, `--add-dir` makes the package writable to
+  // them. Deny it at the sandbox's filesystem level too (merged into the user's own sandbox settings, which it does not
+  // turn on or off).
+  if (readDirs.length) args.push('--settings', JSON.stringify({ sandbox: { filesystem: { denyWrite: readDirs } } }))
   // Claude's subagents inherit the CLI's MCP servers and cannot be filtered
   // per server; they keep plugin tools rather than losing subagents and
   // skills altogether (Charter protocols, 插件 MCP 与宿主调用).
