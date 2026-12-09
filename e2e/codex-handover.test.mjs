@@ -179,5 +179,33 @@ await scenario('session/resume 与 prompt 同一次写入：prompt 不抢在接�
   assert.equal(JSON.parse(fs.readFileSync(path.join(state, 'session-map.json'), 'utf8')).s, taken)
 })
 
+await scenario('两次接手同一线程排队、中间会话同批来了 prompt：后一次接手期间它也被挡住，所有 turn 都能结束', async ({ drv, calls }) => {
+  await drv.prompt('a', 'a1')
+  await drv.wait('a')
+  const taken = calls().find(c => c.method === 'turn/start').threadId
+  const [toB, toC, pb] = drv.together(
+    ['session/resume', { sessionId: 'b', agentSessionId: taken }],
+    ['session/resume', { sessionId: 'c', agentSessionId: taken }],
+    ['session/prompt', { sessionId: 'b', contentBlocks: [{ type: 'text', text: 'b1' }] }]
+  )
+  assert.deepEqual(await within(toB, 5000, 'session/resume b'), { sessionId: 'b', agentSessionId: taken })
+  const c = await within(toC.then(r => r, e => e), 5000, 'session/resume c')
+  await pb
+  await drv.wait('b')
+  const b1 = calls().find(x => x.method === 'turn/start' && x.text === 'b1')
+  if (c instanceof Error) {
+    // b's prompt got going first: the thread stays with b.
+    assert.equal(c.code, -32002)
+    assert.equal(b1?.threadId, taken)
+  } else {
+    assert.deepEqual(c, { sessionId: 'c', agentSessionId: taken })
+    assert(b1 && b1.threadId !== taken, `b ran on the thread c took (${b1?.threadId})`)
+    await drv.prompt('c', 'c1')
+    await drv.wait('c')
+    assert.equal(calls().find(x => x.method === 'turn/start' && x.text === 'c1')?.threadId, taken)
+  }
+  assert.deepEqual(drv.turnEnds('b'), ['completed'])
+})
+
 report.write(`node ${process.version} · ${process.platform}/${process.arch} · ${new Date().toISOString()}`)
 process.exit(report.failures ? 1 : 0)

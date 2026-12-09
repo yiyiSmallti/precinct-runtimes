@@ -821,8 +821,14 @@ function adoptThread (sid, agent) {
   const held = o ? [s, o] : [s]
   for (const x of held) x.adopting.add(barrier)
   const turn = adoptions.then(() => {
+    // An earlier hand-over may have moved the thread meanwhile: its owner
+    // now is the one held while this one runs.
     const owner = threadOwner(sid, agent)
     checkAdoptable(s, agent, owner)
+    if (owner && !held.includes(owner)) {
+      owner.adopting.add(barrier)
+      held.push(owner)
+    }
     return moveThread(s, agent, owner)
   })
   adoptions = turn.catch(() => {})

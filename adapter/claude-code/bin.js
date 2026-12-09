@@ -443,7 +443,12 @@ function adoptClaudeSession (sid, agent) {
   let done
   const barrier = new Promise((resolve) => { done = resolve })
   for (const x of held) x.adopting.add(barrier)
-  const turn = adoptions.then(() => moveClaudeSession(s, agent))
+  const hold = (o) => {
+    if (held.includes(o)) return
+    o.adopting.add(barrier)
+    held.push(o)
+  }
+  const turn = adoptions.then(() => moveClaudeSession(s, agent, hold))
   adoptions = turn.catch(() => {})
   const lift = () => {
     for (const x of held) x.adopting.delete(barrier)
@@ -470,7 +475,7 @@ function claudeOwners (sid, agent) {
   return owners
 }
 
-async function moveClaudeSession (s, agent) {
+async function moveClaudeSession (s, agent, hold) {
   const sid = s.id
   const owners = claudeOwners(sid, agent)
   for (const osid of owners) {
@@ -484,6 +489,12 @@ async function moveClaudeSession (s, agent) {
     throw Object.assign(new Error(`session busy: ${sid}`), { code: -32002 })
   }
   if (!switching && owners.size === 0) return
+  // An earlier hand-over may have moved the claude session meanwhile: its
+  // owner now is held too until this one is done.
+  for (const osid of owners) {
+    const o = sessions.get(osid)
+    if (o) hold(o)
+  }
   // Ids change before any wait: a held prompt spawns with the new one, and
   // the former owner's next prompt starts a claude session of its own.
   const ending = []
