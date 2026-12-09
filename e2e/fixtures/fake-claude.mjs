@@ -6,6 +6,7 @@
 //   FAKE_CLAUDE_LOG       file to append JSON lines (argv, env snapshot, decisions)
 //   FAKE_CLAUDE_BEHAVIOR  'perm' (default) asks permission for a Bash tool
 //                         use before finishing; 'plain' just answers text.
+//   FAKE_RELEASE_TURN     a turn whose text is 'hold' answers once this file exists
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -114,7 +115,10 @@ if (argv.includes('--version')) {
 
 process.on('exit', () => log({ kind: 'exit', pid: process.pid, at: Date.now() }))
 // Ended by a signal, as the adapter ends it: still noted.
-if (behavior !== 'replace') process.on('SIGTERM', () => process.exit(0))
+// FAKE_SIGTERM_DELAY_MS stretches that exit, as a busy claude's can be.
+if (behavior !== 'replace') {
+  process.on('SIGTERM', () => setTimeout(() => process.exit(0), Number(process.env.FAKE_SIGTERM_DELAY_MS || 0)))
+}
 emit({ type: 'system', subtype: 'init', session_id: sessionId })
 
 let turn = 0
@@ -138,6 +142,9 @@ rl.on('line', async (line) => {
   log({ kind: 'input', text })
   if (behavior === 'replace' && text === 'hold') {
     fs.writeFileSync(process.env.FAKE_REPLACEMENT_READY, '')
+    while (!fs.existsSync(process.env.FAKE_RELEASE_TURN)) await delay(10)
+  } else if (text === 'hold' && process.env.FAKE_RELEASE_TURN) {
+    // A turn kept at work until the test lets it finish.
     while (!fs.existsSync(process.env.FAKE_RELEASE_TURN)) await delay(10)
   }
   if (behavior === 'http') {

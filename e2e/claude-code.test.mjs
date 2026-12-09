@@ -16,11 +16,14 @@
 //     another claude session than the one handed, keeps the old process
 //     alive next to the new one, or does not say which it runs;
 //     session/release leaves the claude process running while the user
-//     resumes the session in a terminal.
+//     resumes the session in a terminal; another Alcove session holding the
+//     same claude session keeps its process (two processes write one
+//     conversation), or loses it while at work.
 //  8. a Claude session exposing plugin tools can start or resume a subagent,
 //     fork a skill, or start a workflow that inherits those tools, or these
 //     paths are disabled in sessions without plugin tools.
 // Run: node e2e/claude-code.test.mjs   (report: e2e/report/claude-code.md)
+// CLAUDE_ADAPTER points at another adapter/claude-code/bin.js (to compare with main).
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import net from 'node:net'
@@ -33,13 +36,13 @@ import { pathToFileURL } from 'node:url'
 import { Report, tmpdir, writeNodeCommand } from './harness.mjs'
 
 const report = new Report('claude-code 适配器', 'claude-code.md')
-const adapter = path.join(process.cwd(), 'adapter', 'claude-code', 'bin.js')
+const adapter = process.env.CLAUDE_ADAPTER || path.join(process.cwd(), 'adapter', 'claude-code', 'bin.js')
 const fakeClaudeSrc = path.join(process.cwd(), 'e2e', 'fixtures', 'fake-claude.mjs')
 
 // ---- fake bridge: unix socket speaking alcove-bridge/1 -------------------
 const sockPath = (dir, name) => process.platform === 'win32' ? `\\\\.\\pipe\\${path.basename(dir)}-${name}` : path.join(dir, name)
 
-function fakeBridge (socketPath, { outcome = 'allowed-once', drop = false, seen, onAsk, onCancel } = {}) {
+function fakeBridge (socketPath, { outcome = 'allowed-once', drop = false, seen, onAsk, onCancel, onHello } = {}) {
   const server = net.createServer((socket) => {
     let buf = ''
     socket.setEncoding('utf8')
@@ -54,6 +57,7 @@ function fakeBridge (socketPath, { outcome = 'allowed-once', drop = false, seen,
         try { msg = JSON.parse(line) } catch { continue }
         if (msg.method === 'host.hello') {
           socket.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\n')
+          onHello?.(socket)
         } else if (msg.method === 'approval.ask') {
           seen?.push(msg.params)
           if (onAsk) { onAsk(msg, socket); continue }
@@ -110,11 +114,18 @@ function driveAdapter ({ env = {}, args = [] } = {}) {
     statuses,
     stderr: () => errBuf,
     call (method, params) {
-      const id = ++nextId
-      return new Promise((resolve, reject) => {
-        pending.set(id, { resolve, reject })
-        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
+      return this.together([method, params])[0]
+    },
+    // together sends several requests in one write, as one stdin chunk.
+    together (...reqs) {
+      let out = ''
+      const answers = reqs.map(([method, params]) => {
+        const id = ++nextId
+        out += JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'
+        return new Promise((resolve, reject) => pending.set(id, { resolve, reject }))
       })
+      child.stdin.write(out)
+      return answers
     },
     kill () { try { child.kill() } catch {} }
   }
@@ -773,6 +784,138 @@ await scenario('接手：session/resume{agentSessionId} 接上给的 claude 会�
     const ended = exits.find(e => e.pid === prev.pid)
     assert(ended && ended.at <= next.at, `process ${next.pid} started before ${prev.pid} ended`)
   }
+})
+
+await scenario('接手别的会话持有的 claude 会话：原会话忙则拒绝；空闲则先结束其进程、解除映射，再由新会话 --resume，原会话下一轮另起', 'plain', async ({ work, start, state, entries }) => {
+  const hold = path.join(work, 'release-hold')
+  const { drv, prompt, wait } = await start({ FAKE_RELEASE_TURN: hold }, 'anthropic', ['--native'])
+  const map = () => JSON.parse(fs.readFileSync(path.join(state, 'session-map.json'), 'utf8'))
+  // Busy owner: refused, its turn untouched.
+  await prompt('c', 'hold')
+  await until(() => fs.existsSync(path.join(state, 'session-map.json')) && map().c)
+  const held = map().c
+  await assert.rejects(drv.call('session/resume', { sessionId: 'd', agentSessionId: held }), e => e.code === -32002)
+  assert.equal(map().c, held)
+  assert.equal(map().d, undefined)
+  fs.writeFileSync(hold, '')
+  await wait('c')
+  // Idle owner with a resident process.
+  await prompt('a', 'one')
+  await wait('a')
+  const taken = map().a
+  const owner = entries().filter(e => e.kind === 'spawn').at(-1)
+  // A prompt right behind the hand-over waits for the owner's process to end.
+  const adopted = drv.call('session/resume', { sessionId: 'b', agentSessionId: taken })
+  const queued = prompt('b', 'two')
+  assert.deepEqual(await adopted, { sessionId: 'b', agentSessionId: taken })
+  assert(entries().some(e => e.kind === 'exit' && e.pid === owner.pid), "the former owner's claude process still runs")
+  assert.equal(map().a, undefined)
+  assert.equal(map().b, taken)
+  await queued
+  await wait('b')
+  const spawns = entries().filter(e => e.kind === 'spawn')
+  const bSpawn = spawns.find(e => e.argv.includes('--resume') && e.argv[e.argv.indexOf('--resume') + 1] === taken)
+  assert(bSpawn, 'session b did not resume the handed claude session')
+  assert(entries().find(e => e.kind === 'exit' && e.pid === owner.pid).at <= bSpawn.at, 'two processes held the claude session at once')
+  // The former owner starts a claude session of its own.
+  await prompt('a', 'three')
+  await wait('a')
+  const aSpawn = entries().filter(e => e.kind === 'spawn').at(-1)
+  assert(!aSpawn.argv.includes('--resume'), 'the former owner resumed a claude session')
+  assert(map().a && map().a !== taken)
+  assert.equal(map().b, taken)
+  assert.deepEqual(['a', 'b', 'c'].map(sid => drv.events.filter(e => e.sessionId === sid && e.event.type === 'turn/end').length), [2, 1, 1])
+})
+
+await scenario('连续两次接手同一 claude 会话：后一次等前一次把原进程结束后再判归属，同一时刻只有一个进程', 'plain', async ({ state, start, entries }) => {
+  const { drv, prompt, wait } = await start({ FAKE_SIGTERM_DELAY_MS: '800' }, 'anthropic', ['--native'])
+  const map = () => JSON.parse(fs.readFileSync(path.join(state, 'session-map.json'), 'utf8'))
+  await prompt('a', 'one')
+  await wait('a')
+  const taken = map().a
+  const owner = entries().filter(e => e.kind === 'spawn').at(-1)
+  // b takes it from a, whose process is slow to exit; c takes it from b meanwhile.
+  const toB = drv.call('session/resume', { sessionId: 'b', agentSessionId: taken })
+  const toC = drv.call('session/resume', { sessionId: 'c', agentSessionId: taken })
+  await toC
+  assert(entries().some(e => e.kind === 'exit' && e.pid === owner.pid), "c took the claude session while a's process still ran")
+  await toB
+  await prompt('c', 'two')
+  await wait('c')
+  const cSpawn = entries().filter(e => e.kind === 'spawn').at(-1)
+  assert.equal(cSpawn.argv[cSpawn.argv.indexOf('--resume') + 1], taken)
+  assert(entries().find(e => e.kind === 'exit' && e.pid === owner.pid).at <= cSpawn.at, 'two processes held the claude session at once')
+  assert.equal(map().c, taken)
+  assert.equal(map().a, undefined)
+  assert.equal(map().b, undefined)
+})
+
+await scenario('接手未完成时 session/release：等原持有会话的进程退出后才应答', 'plain', async ({ state, start, entries }) => {
+  const { drv, prompt, wait } = await start({ FAKE_SIGTERM_DELAY_MS: '800' }, 'anthropic', ['--native'])
+  await prompt('a', 'one')
+  await wait('a')
+  const taken = JSON.parse(fs.readFileSync(path.join(state, 'session-map.json'), 'utf8')).a
+  const owner = entries().filter(e => e.kind === 'spawn').at(-1)
+  const adopted = drv.call('session/resume', { sessionId: 'b', agentSessionId: taken })
+  await drv.call('session/release', { sessionId: 'b' })
+  assert(entries().some(e => e.kind === 'exit' && e.pid === owner.pid), "session/release answered while the former owner's process still ran")
+  await adopted
+})
+
+await scenario('session/resume 与 prompt 同一次写入：prompt 等接手完成再 --resume，原会话同批的 prompt 另起', 'plain', async ({ state, start, entries }) => {
+  const { drv, prompt, wait } = await start({ FAKE_SIGTERM_DELAY_MS: '300' }, 'anthropic', ['--native'])
+  const map = () => JSON.parse(fs.readFileSync(path.join(state, 'session-map.json'), 'utf8'))
+  await prompt('a', 'one')
+  await wait('a')
+  const taken = map().a
+  const owner = entries().filter(e => e.kind === 'spawn').at(-1)
+  const text = (t) => ({ contentBlocks: [{ type: 'text', text: t }] })
+  const [adopted, pb, pa] = drv.together(
+    ['session/resume', { sessionId: 'b', agentSessionId: taken }],
+    ['session/prompt', { sessionId: 'b', ...text('two') }],
+    ['session/prompt', { sessionId: 'a', ...text('three') }]
+  )
+  assert.deepEqual(await adopted, { sessionId: 'b', agentSessionId: taken })
+  await Promise.all([pb, pa])
+  await wait('b')
+  await wait('a')
+  const spawns = entries().filter(e => e.kind === 'spawn' && e.pid !== owner.pid)
+  const resumed = spawns.filter(e => e.argv.includes('--resume'))
+  assert.equal(resumed.length, 1, `spawns ${JSON.stringify(spawns.map(e => e.argv.slice(e.argv.indexOf('--resume'))))}`)
+  assert.equal(resumed[0].argv[resumed[0].argv.indexOf('--resume') + 1], taken)
+  const ended = entries().find(e => e.kind === 'exit' && e.pid === owner.pid)
+  assert(ended && ended.at <= resumed[0].at, 'two processes held the claude session at once')
+  assert.equal(map().b, taken)
+  assert(map().a && map().a !== taken)
+})
+
+await scenario('取消排在别的接手后面、被挡住的 prompt（原会话进程仍挂着）：这一轮只结束一次', 'plain', async ({ work, state, start }) => {
+  const socketPath = sockPath(work, 'bridge.sock')
+  let hello
+  const bridge = await fakeBridge(socketPath, { onHello: (socket) => { hello = socket } })
+  try {
+    const { drv, prompt, wait } = await start({ FAKE_SIGTERM_DELAY_MS: '800', ALCOVE_BRIDGE_HOST: socketPath, ALCOVE_BRIDGE_HOST_TOKEN: 'local-test' }, 'anthropic', ['--native'])
+    await until(() => hello)
+    const map = () => JSON.parse(fs.readFileSync(path.join(state, 'session-map.json'), 'utf8'))
+    for (const sid of ['x', 'y', 'a']) {
+      await prompt(sid, 'zero')
+      await wait(sid)
+    }
+    // Two hand-overs whose former owners are slow to exit run first; c's,
+    // taking a's claude session, queues behind them and holds a meanwhile,
+    // long enough for a's cancelled process to exit while still attached.
+    const toB = drv.call('session/resume', { sessionId: 'b', agentSessionId: map().x })
+    const toD = drv.call('session/resume', { sessionId: 'd', agentSessionId: map().y })
+    const toC = drv.call('session/resume', { sessionId: 'c', agentSessionId: map().a })
+    await prompt('a', 'two')
+    await until(() => drv.events.filter(e => e.sessionId === 'a' && e.event.type === 'user/message').length === 2)
+    hello.write(JSON.stringify({ jsonrpc: '2.0', id: 901, method: 'session.cancel', params: { sessionId: 'a' } }) + '\n')
+    await Promise.all([toB, toD, toC])
+    await wait('a')
+    await delay(300)
+    const ends = drv.events.filter(e => e.sessionId === 'a' && e.event.type === 'turn/end').map(e => JSON.stringify(e.event))
+    assert.equal(ends.length, 2, `turn/end for a: ${JSON.stringify(ends)}`)
+  } finally { bridge.close() }
 })
 
 report.write(`node ${process.version} · ${process.platform}/${process.arch} · ${new Date().toISOString()}`)
