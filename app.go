@@ -320,7 +320,7 @@ var nativeStatus atomic.Value // string
 
 // syncNativeRegistration registers codex-native (mode native) when the
 // machine's own codex is usable: resolves to an absolute path and reports
-// a supported version (0.172.x or 0.173.x).
+// a supported version (0.172.x–0.174.x).
 func (a *app) syncNativeRegistration() {
 	ctx, cancel := context.WithTimeout(a.ctx, 5*time.Second)
 	defer cancel()
@@ -351,8 +351,8 @@ func (a *app) syncNativeRegistration() {
 	if len(fields) > 0 {
 		v = fields[len(fields)-1]
 	}
-	if !strings.HasPrefix(v, "0.172.") && !strings.HasPrefix(v, "0.173.") {
-		a.dropNative(ctx, "本机 codex 版本 "+v+" 不在受支持的 0.172.x/0.173.x，未登记 Codex（本机）")
+	if !strings.HasPrefix(v, "0.172.") && !strings.HasPrefix(v, "0.173.") && !strings.HasPrefix(v, "0.174.") {
+		a.dropNative(ctx, "本机 codex 版本 "+v+" 不在受支持的 0.172.x–0.174.x，未登记 Codex（本机）")
 		return
 	}
 	reg := alcove.RuntimeRegistration{
@@ -671,7 +671,7 @@ func (a *app) page() settingsPage {
 
 	if providerID == "codex" {
 		note, _ := nativeStatus.Load().(string)
-		desc := "本机 codex 可用且版本受支持（0.172.x/0.173.x）：已登记 Codex（本机），它以你自己的登录与配置运行，Alcove 不注入凭据、SOUL 或个人上下文。"
+		desc := "本机 codex 可用且版本受支持（0.172.x–0.174.x）：已登记 Codex（本机），它以你自己的登录与配置运行，Alcove 不注入凭据、SOUL 或个人上下文。"
 		if note != "" {
 			desc = note
 		}
