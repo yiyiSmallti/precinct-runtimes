@@ -1,11 +1,13 @@
 # codex-native
 
-node v26.8.2 · darwin/arm64 · 2026-12-04T11:26:12.305Z
+node v24.22.1 · darwin/arm64 · 2026-12-08T14:57:19.814Z
 
 | 步骤 | 结果 | 说明 |
 | --- | --- | --- |
 | 受支持版本 0.173.0：登记 codex-native（mode native、readOnly、--native） | PASS |  |
 | 受支持版本 0.172.x：登记 codex-native | PASS |  |
+| 受支持版本 0.174.0（C4 真实运行验证过）：登记 codex-native | PASS |  |
+| 不受支持版本 0.175.0：不登记 codex-native | PASS |  |
 | 不受支持版本 0.170.0：不登记 codex-native | PASS |  |
 | 默认配置且未安装托管版本：独立登记 codex-native | PASS |  |
 | 本机 codex 降级或移除后撤销已登记的 codex-native，恢复后重新登记 | PASS |  |

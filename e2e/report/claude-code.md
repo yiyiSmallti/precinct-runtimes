@@ -1,6 +1,6 @@
 # claude-code
 
-node v24.22.1 · darwin/arm64 · 2026-12-08T14:13:29.557Z
+node v24.22.1 · darwin/arm64 · 2026-12-09T03:53:56.157Z
 
 | 步骤 | 结果 | 说明 |
 | --- | --- | --- |
@@ -10,7 +10,8 @@ node v24.22.1 · darwin/arm64 · 2026-12-08T14:13:29.557Z
 | 档位：完全放行带 --permission-mode bypassPermissions；确认每一步照旧经权限工具问桥 | PASS |  |
 | 只读：--disallowedTools 四个全在，权限请求不过桥直接 deny | PASS | {"behavior":"deny","message":"工作区处于只读期间，这项操作被禁用"} |
 | 续聊映射：适配器重启后 session/resume 让 claude 带 --resume 原会话 id | PASS |  |
-| 托管 vs 本机：SOUL/模型/CLAUDE_CONFIG_DIR 只在托管；mcp-config 都在状态目录 | PASS |  |
+| 托管 vs 本机：SOUL/模型/CLAUDE_CONFIG_DIR 只在托管；mcp-config 都在状态目录；两种都关掉后台任务 | PASS |  |
+| 本机模式 + 插件技能（pstack）：包目录 --add-dir 可读、Edit/Write/NotebookEdit 被禁、沙盒 denyWrite 挡住 shell 写入，/poteto-mode 带技能正文和绝对目录进这一轮 | PASS |  |
 | 转换器：只绑 loopback，无 bearer/错 bearer 一律拒绝 | PASS |  |
 | 并发审批按来源会话绑定；取消仅撤回对应审批 | PASS |  |
 | 旧进程迟到的 result 和 close 不结束替换进程的回合 | PASS |  |
