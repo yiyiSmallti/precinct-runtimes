@@ -16,11 +16,14 @@
 //     another claude session than the one handed, keeps the old process
 //     alive next to the new one, or does not say which it runs;
 //     session/release leaves the claude process running while the user
-//     resumes the session in a terminal.
+//     resumes the session in a terminal; another Alcove session holding the
+//     same claude session keeps its process (two processes write one
+//     conversation), or loses it while at work.
 //  8. a Claude session exposing plugin tools can start or resume a subagent,
 //     fork a skill, or start a workflow that inherits those tools, or these
 //     paths are disabled in sessions without plugin tools.
 // Run: node e2e/claude-code.test.mjs   (report: e2e/report/claude-code.md)
+// CLAUDE_ADAPTER points at another adapter/claude-code/bin.js (to compare with main).
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import net from 'node:net'
@@ -33,7 +36,7 @@ import { pathToFileURL } from 'node:url'
 import { Report, tmpdir, writeNodeCommand } from './harness.mjs'
 
 const report = new Report('claude-code 适配器', 'claude-code.md')
-const adapter = path.join(process.cwd(), 'adapter', 'claude-code', 'bin.js')
+const adapter = process.env.CLAUDE_ADAPTER || path.join(process.cwd(), 'adapter', 'claude-code', 'bin.js')
 const fakeClaudeSrc = path.join(process.cwd(), 'e2e', 'fixtures', 'fake-claude.mjs')
 
 // ---- fake bridge: unix socket speaking alcove-bridge/1 -------------------
@@ -713,6 +716,47 @@ await scenario('接手：session/resume{agentSessionId} 接上给的 claude 会�
     const ended = exits.find(e => e.pid === prev.pid)
     assert(ended && ended.at <= next.at, `process ${next.pid} started before ${prev.pid} ended`)
   }
+})
+
+await scenario('接手别的会话持有的 claude 会话：原会话忙则拒绝；空闲则先结束其进程、解除映射，再由新会话 --resume，原会话下一轮另起', 'plain', async ({ work, start, state, entries }) => {
+  const hold = path.join(work, 'release-hold')
+  const { drv, prompt, wait } = await start({ FAKE_RELEASE_TURN: hold }, 'anthropic', ['--native'])
+  const map = () => JSON.parse(fs.readFileSync(path.join(state, 'session-map.json'), 'utf8'))
+  // Busy owner: refused, its turn untouched.
+  await prompt('c', 'hold')
+  await until(() => fs.existsSync(path.join(state, 'session-map.json')) && map().c)
+  const held = map().c
+  await assert.rejects(drv.call('session/resume', { sessionId: 'd', agentSessionId: held }), e => e.code === -32002)
+  assert.equal(map().c, held)
+  assert.equal(map().d, undefined)
+  fs.writeFileSync(hold, '')
+  await wait('c')
+  // Idle owner with a resident process.
+  await prompt('a', 'one')
+  await wait('a')
+  const taken = map().a
+  const owner = entries().filter(e => e.kind === 'spawn').at(-1)
+  // A prompt right behind the hand-over waits for the owner's process to end.
+  const adopted = drv.call('session/resume', { sessionId: 'b', agentSessionId: taken })
+  const queued = prompt('b', 'two')
+  assert.deepEqual(await adopted, { sessionId: 'b', agentSessionId: taken })
+  assert(entries().some(e => e.kind === 'exit' && e.pid === owner.pid), "the former owner's claude process still runs")
+  assert.equal(map().a, undefined)
+  assert.equal(map().b, taken)
+  await queued
+  await wait('b')
+  const spawns = entries().filter(e => e.kind === 'spawn')
+  const bSpawn = spawns.find(e => e.argv.includes('--resume') && e.argv[e.argv.indexOf('--resume') + 1] === taken)
+  assert(bSpawn, 'session b did not resume the handed claude session')
+  assert(entries().find(e => e.kind === 'exit' && e.pid === owner.pid).at <= bSpawn.at, 'two processes held the claude session at once')
+  // The former owner starts a claude session of its own.
+  await prompt('a', 'three')
+  await wait('a')
+  const aSpawn = entries().filter(e => e.kind === 'spawn').at(-1)
+  assert(!aSpawn.argv.includes('--resume'), 'the former owner resumed a claude session')
+  assert(map().a && map().a !== taken)
+  assert.equal(map().b, taken)
+  assert.deepEqual(['a', 'b', 'c'].map(sid => drv.events.filter(e => e.sessionId === sid && e.event.type === 'turn/end').length), [2, 1, 1])
 })
 
 report.write(`node ${process.version} · ${process.platform}/${process.arch} · ${new Date().toISOString()}`)

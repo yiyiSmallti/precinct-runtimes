@@ -636,6 +636,7 @@ function getOrCreateSession (sid) {
       activeTurnId: null,
       approvalAbort: null,
       turnFinish: null,
+      adopting: null,
       queue: [],
       waiters: []
     }
@@ -762,6 +763,12 @@ async function drainQueue (s) {
         s.titled = true
         emitDurable(s, 'session/title', { title: item.text.trim().split('\n')[0].slice(0, 60) })
       }
+      // A hand-over under way decides which thread this turn runs on.
+      while (s.adopting) await s.adopting
+      if (s.aborted) {
+        emitDurable(s, 'turn/end', { reason: { kind: 'aborted', by: 'user' } })
+        continue
+      }
       const threadId = await ensureSessionThread(s)
       const donePromise = new Promise((resolve) => { s.turnFinish = resolve })
       const startRes = await callCodex('turn/start', {
@@ -800,14 +807,30 @@ async function adoptThread (sid, agent) {
     // Its events would go astray.
     throw Object.assign(new Error(`thread busy in session ${owner}`), { code: -32002 })
   }
+  if (s.threadId !== agent && (s.running || s.queue.length > 0)) {
+    throw Object.assign(new Error(`session busy: ${sid}`), { code: -32002 })
+  }
+  // Prompts to either session wait until the thread changed hands: one
+  // started meanwhile would run on a thread about to be unloaded or moved.
+  let done
+  const adopting = new Promise((resolve) => { done = resolve })
+  const held = owned ? [s, o] : [s]
+  for (const x of held) x.adopting = adopting
+  try {
+    return await moveThread(s, agent, owned ? o : null)
+  } finally {
+    for (const x of held) if (x.adopting === adopting) x.adopting = null
+    done()
+  }
+}
+
+async function moveThread (s, agent, o) {
+  const sid = s.id
   if (s.threadId === agent) {
     await ensureSessionThread(s, { strict: true })
     return { sessionId: sid, agentSessionId: agent }
   }
-  if (s.running || s.queue.length > 0) {
-    throw Object.assign(new Error(`session busy: ${sid}`), { code: -32002 })
-  }
-  if (owned) await unloadThread(o)
+  if (o) await unloadThread(o)
   await unloadThread(s)
   const prev = s.threadId
   s.threadId = agent
@@ -819,10 +842,10 @@ async function adoptThread (sid, agent) {
     throw Object.assign(new Error(`thread not resumable: ${agent}: ${err?.message ?? err}`), { code: -32004 })
   }
   if (prev && threadToSession.get(prev) === sid) threadToSession.delete(prev)
-  if (owned) {
+  if (o) {
     // The other session no longer runs it.
     o.threadId = null
-    delete sessionMap[owner]
+    delete sessionMap[o.id]
   }
   s.titled = true
   sessionMap[sid] = agent
@@ -871,6 +894,7 @@ const sdk = createSdkServer({
         const sid = String(params.sessionId || '')
         const s = sessions.get(sid)
         if (s) {
+          while (s.adopting) await s.adopting
           if (s.running || s.queue.length > 0) {
             throw Object.assign(new Error(`session busy: ${sid}`), { code: -32002 })
           }

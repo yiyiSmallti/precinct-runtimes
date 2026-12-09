@@ -1,6 +1,6 @@
 # claude-code
 
-node v24.22.1 · darwin/arm64 · 2026-12-08T09:16:00.150Z
+node v24.22.1 · darwin/arm64 · 2026-12-09T02:06:06.827Z
 
 | 步骤 | 结果 | 说明 |
 | --- | --- | --- |
@@ -20,3 +20,4 @@ node v24.22.1 · darwin/arm64 · 2026-12-08T09:16:00.150Z
 | 只读 Claude 仅使用内置 alcove 服务器，不加载 Alcove 插件 MCP | PASS |  |
 | 本机 Claude 仅使用内置 alcove 服务器，不加载 Alcove 插件 MCP | PASS |  |
 | 接手：session/resume{agentSessionId} 接上给的 claude 会话并告知；session/release 结束进程，下一轮再 --resume | PASS |  |
+| 接手别的会话持有的 claude 会话：原会话忙则拒绝；空闲则先结束其进程、解除映射，再由新会话 --resume，原会话下一轮另起 | PASS |  |

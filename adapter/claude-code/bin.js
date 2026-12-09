@@ -417,6 +417,60 @@ async function releaseProc (s) {
   }
 }
 
+// adoptClaudeSession hands Alcove session sid the claude session agent (ADR
+// 0011/0014). A claude session runs in at most one process: another Alcove
+// session holding it is refused while at work, and when idle loses it — its
+// process ends and its mapping goes — before sid may resume it.
+async function adoptClaudeSession (sid, agent) {
+  const s = getOrCreateSession(sid)
+  const owners = new Set()
+  for (const [osid, cid] of Object.entries(sessionMap)) {
+    if (osid !== sid && cid === agent) owners.add(osid)
+  }
+  for (const o of sessions.values()) {
+    if (o.id !== sid && o.claudeSessionId === agent) owners.add(o.id)
+  }
+  for (const osid of owners) {
+    const o = sessions.get(osid)
+    if (o && (o.running || o.queue.length > 0)) {
+      throw Object.assign(new Error(`claude session busy in session ${osid}`), { code: -32002 })
+    }
+  }
+  const switching = s.claudeSessionId !== agent
+  if (switching && (s.running || s.queue.length > 0)) {
+    throw Object.assign(new Error(`session busy: ${sid}`), { code: -32002 })
+  }
+  if (!switching && owners.size === 0) return
+  // Ids change before any wait: a prompt arriving meanwhile spawns with the
+  // new one, and the former owner's next prompt starts a claude session of
+  // its own.
+  const ending = []
+  for (const osid of owners) {
+    delete sessionMap[osid]
+    const o = sessions.get(osid)
+    if (o) {
+      o.claudeSessionId = null
+      ending.push(o)
+    }
+  }
+  if (switching) {
+    s.claudeSessionId = agent
+    s.titled = true
+    ending.push(s)
+  }
+  sessionMap[sid] = agent
+  saveSessionMap(sessionMap)
+  let done
+  const adopting = new Promise((resolve) => { done = resolve })
+  s.adopting = adopting
+  try {
+    await Promise.all(ending.map(releaseProc))
+  } finally {
+    if (s.adopting === adopting) s.adopting = null
+    done()
+  }
+}
+
 function getOrCreateSession (sid) {
   let s = sessions.get(sid)
   if (!s) {
@@ -436,6 +490,8 @@ function getOrCreateSession (sid) {
       approvalAbort: null,
       turnFinish: null,
       proc: null,
+      releasing: null,
+      adopting: null,
       queue: [],
       waiters: []
     }
@@ -597,8 +653,10 @@ async function drainQueue (s) {
         s.titled = true
         emitDurable(s, 'session/title', { title: item.text.trim().split('\n')[0].slice(0, 60) })
       }
-      // A release under way ends its process first: never two at once.
-      while (s.releasing) await s.releasing
+      // A release or hand-over under way ends its processes first: never
+      // two at once on one claude session.
+      while (s.releasing || s.adopting) await (s.releasing || s.adopting)
+      if (s.aborted) throw Object.assign(new Error('cancelled'), { aborted: true })
       if (!s.proc) {
         await spawnClaude(s)
       }
@@ -609,7 +667,9 @@ async function drainQueue (s) {
       }) + '\n')
       await donePromise
     } catch (err) {
-      emitDurable(s, 'turn/end', { reason: { kind: 'error', message: String(err?.message ?? err) } })
+      emitDurable(s, 'turn/end', {
+        reason: err?.aborted ? { kind: 'aborted', by: 'user' } : { kind: 'error', message: String(err?.message ?? err) }
+      })
     } finally {
       s.approvalAbort.abort()
       s.approvalAbort = null
@@ -659,18 +719,7 @@ const sdk = createSdkServer({
         const sid = String(params.sessionId || '')
         const agent = typeof params.agentSessionId === 'string' ? params.agentSessionId : ''
         if (sid && agent) {
-          const s = getOrCreateSession(sid)
-          if (s.claudeSessionId !== agent) {
-            if (s.running) {
-              throw Object.assign(new Error(`session busy: ${sid}`), { code: -32002 })
-            }
-            // The new id first: a prompt waiting on the release spawns with it.
-            s.claudeSessionId = agent
-            s.titled = true
-            sessionMap[sid] = agent
-            saveSessionMap(sessionMap)
-            await releaseProc(s)
-          }
+          await adoptClaudeSession(sid, agent)
           return { sessionId: sid, agentSessionId: agent }
         }
         if (!sid || !sessionMap[sid]) {
