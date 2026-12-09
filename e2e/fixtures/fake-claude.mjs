@@ -114,7 +114,10 @@ if (argv.includes('--version')) {
 
 process.on('exit', () => log({ kind: 'exit', pid: process.pid, at: Date.now() }))
 // Ended by a signal, as the adapter ends it: still noted.
-if (behavior !== 'replace') process.on('SIGTERM', () => process.exit(0))
+// FAKE_SIGTERM_DELAY_MS stretches that exit, as a busy claude's can be.
+if (behavior !== 'replace') {
+  process.on('SIGTERM', () => setTimeout(() => process.exit(0), Number(process.env.FAKE_SIGTERM_DELAY_MS || 0)))
+}
 emit({ type: 'system', subtype: 'init', session_id: sessionId })
 
 let turn = 0

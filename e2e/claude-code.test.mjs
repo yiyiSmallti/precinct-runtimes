@@ -759,5 +759,28 @@ await scenario('接手别的会话持有的 claude 会话：原会话忙则拒�
   assert.deepEqual(['a', 'b', 'c'].map(sid => drv.events.filter(e => e.sessionId === sid && e.event.type === 'turn/end').length), [2, 1, 1])
 })
 
+await scenario('连续两次接手同一 claude 会话：后一次等前一次把原进程结束后再判归属，同一时刻只有一个进程', 'plain', async ({ state, start, entries }) => {
+  const { drv, prompt, wait } = await start({ FAKE_SIGTERM_DELAY_MS: '800' }, 'anthropic', ['--native'])
+  const map = () => JSON.parse(fs.readFileSync(path.join(state, 'session-map.json'), 'utf8'))
+  await prompt('a', 'one')
+  await wait('a')
+  const taken = map().a
+  const owner = entries().filter(e => e.kind === 'spawn').at(-1)
+  // b takes it from a, whose process is slow to exit; c takes it from b meanwhile.
+  const toB = drv.call('session/resume', { sessionId: 'b', agentSessionId: taken })
+  const toC = drv.call('session/resume', { sessionId: 'c', agentSessionId: taken })
+  await toC
+  assert(entries().some(e => e.kind === 'exit' && e.pid === owner.pid), "c took the claude session while a's process still ran")
+  await toB
+  await prompt('c', 'two')
+  await wait('c')
+  const cSpawn = entries().filter(e => e.kind === 'spawn').at(-1)
+  assert.equal(cSpawn.argv[cSpawn.argv.indexOf('--resume') + 1], taken)
+  assert(entries().find(e => e.kind === 'exit' && e.pid === owner.pid).at <= cSpawn.at, 'two processes held the claude session at once')
+  assert.equal(map().c, taken)
+  assert.equal(map().a, undefined)
+  assert.equal(map().b, undefined)
+})
+
 report.write(`node ${process.version} · ${process.platform}/${process.arch} · ${new Date().toISOString()}`)
 process.exit(report.failures ? 1 : 0)

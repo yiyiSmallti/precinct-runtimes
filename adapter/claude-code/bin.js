@@ -420,8 +420,18 @@ async function releaseProc (s) {
 // adoptClaudeSession hands Alcove session sid the claude session agent (ADR
 // 0011/0014). A claude session runs in at most one process: another Alcove
 // session holding it is refused while at work, and when idle loses it — its
-// process ends and its mapping goes — before sid may resume it.
-async function adoptClaudeSession (sid, agent) {
+// process ends and its mapping goes — before sid may resume it. One
+// hand-over at a time: the next one judges ownership only after the
+// previous one's processes are gone, so an owner still waiting on a
+// release never looks idle and empty-handed.
+let adoptions = Promise.resolve()
+function adoptClaudeSession (sid, agent) {
+  const turn = adoptions.then(() => moveClaudeSession(sid, agent))
+  adoptions = turn.catch(() => {})
+  return turn
+}
+
+async function moveClaudeSession (sid, agent) {
   const s = getOrCreateSession(sid)
   const owners = new Set()
   for (const [osid, cid] of Object.entries(sessionMap)) {
