@@ -692,10 +692,11 @@ await scenario('插件 MCP 合并、隔离环境、保留工作目录和参数�
   assert.deepEqual(Object.keys(servers).sort(), ['alcove', 'office-extra', 'office-main'])
   assert.equal(path.basename(servers.alcove.args[0]), 'alcove-mcp.js')
   assert(first.env.hasAnthropicApiKey)
+  // The scenario turns agent teams on: with plugin MCP servers loaded they stay on, as subagents and skills do.
   assert.deepEqual(entries().find(e => e.kind === 'mcpEnv'), {
     kind: 'mcpEnv', hasConfigPath: false,
     workflowsDisabled: process.env.CLAUDE_CODE_DISABLE_WORKFLOWS === '1',
-    teamsDisabled: process.env.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS !== '1'
+    teamsDisabled: false
   })
   // Subagents and skills stay available with plugin MCP servers loaded.
   for (const flag of ['Agent', 'Task', 'SendMessage', '--disable-slash-commands']) {
