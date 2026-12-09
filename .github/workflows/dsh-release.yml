@@ -1,15 +1,56 @@
 name: dsh runtime release
 
+# A dsh-v<version> tag publishes the dsh archives. A merge to main that
+# changes dsh_version in dsh/build-archive.sh tags itself dsh-v<version>
+# when that tag does not exist yet and publishes the same way.
 on:
   push:
     tags:
       - 'dsh-v*'
+    branches: [main]
+    paths: [dsh/build-archive.sh]
 
 permissions:
   contents: read
 
 jobs:
+  # The tag this run publishes, or none. A tag made with the job's token
+  # starts no other run.
+  tag:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^dsh_version=//p' dsh/build-archive.sh)
+          [[ -n $version ]] || { echo "::error::dsh/build-archive.sh sets no dsh_version"; exit 1; }
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            [[ $GITHUB_REF_NAME == "dsh-v$version" ]] \
+              || { echo "::error::$GITHUB_REF_NAME does not match dsh_version $version"; exit 1; }
+            echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          tag=dsh-v$version
+          if gh api "repos/$GH_REPO/git/ref/tags/$tag" >/dev/null 2>&1; then
+            echo "$tag already exists, nothing to release"
+            exit 0
+          fi
+          gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" >/dev/null
+          echo "Tagged $GITHUB_SHA as $tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: tag
+    if: needs.tag.outputs.tag != ''
     strategy:
       fail-fast: false
       matrix:
@@ -60,7 +101,7 @@ jobs:
           compression-level: 0
 
   publish:
-    needs: build
+    needs: [tag, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -74,11 +115,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.tag.outputs.tag }}
         shell: bash
         working-directory: artifacts
         run: |
           set -euo pipefail
           assets=(dsh-*-darwin-arm64.tar.gz dsh-*-darwin-amd64.tar.gz dsh-*-windows-amd64.zip)
           sha256sum "${assets[@]}" | tee SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+          gh release create "$TAG" --verify-tag --title "$TAG" \
             "${assets[@]}" SHA256SUMS
