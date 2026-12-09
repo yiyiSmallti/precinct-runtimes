@@ -295,6 +295,12 @@ async function prepareManagedEnv () {
   return env
 }
 
+// ALCOVE_PLUGIN_READ_DIRS: absolute package directories Alcove lets this
+// session read (os path-list separated).
+function pluginReadDirs () {
+  return (process.env.ALCOVE_PLUGIN_READ_DIRS || '').split(path.delimiter).filter((d) => d && path.isAbsolute(d))
+}
+
 function sessionArgs (s, mcpConfigPath) {
   const args = [
     '-p',
@@ -312,7 +318,17 @@ function sessionArgs (s, mcpConfigPath) {
       args.push('--append-system-prompt', instructions)
     }
   }
-  if (READ_ONLY) args.push('--disallowedTools', 'Edit', 'Write', 'NotebookEdit', 'Bash')
+  // Plugin packages whose skills a `/name` loads (pstack for a coding task, ADR 0011 决定 7): readable without a prompt
+  // each time a skill points at a file of its own, never writable.
+  const readDirs = pluginReadDirs()
+  for (const dir of readDirs) args.push('--add-dir', dir)
+  const denied = READ_ONLY ? ['Edit', 'Write', 'NotebookEdit', 'Bash'] : []
+  for (const dir of readDirs) denied.push(`Edit(/${dir}/**)`, `Write(/${dir}/**)`, `NotebookEdit(/${dir}/**)`)
+  if (denied.length) args.push('--disallowedTools', ...denied)
+  // The tool rules do not reach shell commands: with Claude's Bash sandbox on, `--add-dir` makes the package writable to
+  // them. Deny it at the sandbox's filesystem level too (merged into the user's own sandbox settings, which it does not
+  // turn on or off).
+  if (readDirs.length) args.push('--settings', JSON.stringify({ sandbox: { filesystem: { denyWrite: readDirs } } }))
   // Claude's subagents inherit the CLI's MCP servers and cannot be filtered
   // per server; they keep plugin tools rather than losing subagents and
   // skills altogether (Charter protocols, 插件 MCP 与宿主调用).
@@ -332,6 +348,9 @@ async function spawnClaude (s) {
   } else {
     env = await prepareManagedEnv()
   }
+  // A turn ends at its result: a subagent or shell command left running in the background would finish in a turn of
+  // its own that no prompt waits for, and the host would never hear its outcome. Both modes keep them in the foreground.
+  env.CLAUDE_CODE_DISABLE_BACKGROUND_TASKS = '1'
   const token = randomBytes(24).toString('hex')
   const configPath = writeMcpConfig(token)
   let proc
