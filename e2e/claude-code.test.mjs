@@ -42,7 +42,7 @@ const fakeClaudeSrc = path.join(process.cwd(), 'e2e', 'fixtures', 'fake-claude.m
 // ---- fake bridge: unix socket speaking alcove-bridge/1 -------------------
 const sockPath = (dir, name) => process.platform === 'win32' ? `\\\\.\\pipe\\${path.basename(dir)}-${name}` : path.join(dir, name)
 
-function fakeBridge (socketPath, { outcome = 'allowed-once', drop = false, seen, onAsk, onCancel } = {}) {
+function fakeBridge (socketPath, { outcome = 'allowed-once', drop = false, seen, onAsk, onCancel, onHello } = {}) {
   const server = net.createServer((socket) => {
     let buf = ''
     socket.setEncoding('utf8')
@@ -57,6 +57,7 @@ function fakeBridge (socketPath, { outcome = 'allowed-once', drop = false, seen,
         try { msg = JSON.parse(line) } catch { continue }
         if (msg.method === 'host.hello') {
           socket.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: {} }) + '\n')
+          onHello?.(socket)
         } else if (msg.method === 'approval.ask') {
           seen?.push(msg.params)
           if (onAsk) { onAsk(msg, socket); continue }
@@ -868,6 +869,35 @@ await scenario('session/resume 与 prompt 同一次写入：prompt 等接手完�
   assert(ended && ended.at <= resumed[0].at, 'two processes held the claude session at once')
   assert.equal(map().b, taken)
   assert(map().a && map().a !== taken)
+})
+
+await scenario('取消排在别的接手后面、被挡住的 prompt（原会话进程仍挂着）：这一轮只结束一次', 'plain', async ({ work, state, start }) => {
+  const socketPath = sockPath(work, 'bridge.sock')
+  let hello
+  const bridge = await fakeBridge(socketPath, { onHello: (socket) => { hello = socket } })
+  try {
+    const { drv, prompt, wait } = await start({ FAKE_SIGTERM_DELAY_MS: '800', ALCOVE_BRIDGE_HOST: socketPath, ALCOVE_BRIDGE_HOST_TOKEN: 'local-test' }, 'anthropic', ['--native'])
+    await until(() => hello)
+    const map = () => JSON.parse(fs.readFileSync(path.join(state, 'session-map.json'), 'utf8'))
+    for (const sid of ['x', 'y', 'a']) {
+      await prompt(sid, 'zero')
+      await wait(sid)
+    }
+    // Two hand-overs whose former owners are slow to exit run first; c's,
+    // taking a's claude session, queues behind them and holds a meanwhile,
+    // long enough for a's cancelled process to exit while still attached.
+    const toB = drv.call('session/resume', { sessionId: 'b', agentSessionId: map().x })
+    const toD = drv.call('session/resume', { sessionId: 'd', agentSessionId: map().y })
+    const toC = drv.call('session/resume', { sessionId: 'c', agentSessionId: map().a })
+    await prompt('a', 'two')
+    await until(() => drv.events.filter(e => e.sessionId === 'a' && e.event.type === 'user/message').length === 2)
+    hello.write(JSON.stringify({ jsonrpc: '2.0', id: 901, method: 'session.cancel', params: { sessionId: 'a' } }) + '\n')
+    await Promise.all([toB, toD, toC])
+    await wait('a')
+    await delay(300)
+    const ends = drv.events.filter(e => e.sessionId === 'a' && e.event.type === 'turn/end').map(e => JSON.stringify(e.event))
+    assert.equal(ends.length, 2, `turn/end for a: ${JSON.stringify(ends)}`)
+  } finally { bridge.close() }
 })
 
 report.write(`node ${process.version} · ${process.platform}/${process.arch} · ${new Date().toISOString()}`)

@@ -1,6 +1,6 @@
 # claude-code
 
-node v24.22.1 · darwin/arm64 · 2026-12-09T03:40:34.710Z
+node v24.22.1 · darwin/arm64 · 2026-12-09T03:51:25.658Z
 
 | 步骤 | 结果 | 说明 |
 | --- | --- | --- |
@@ -25,3 +25,4 @@ node v24.22.1 · darwin/arm64 · 2026-12-09T03:40:34.710Z
 | 连续两次接手同一 claude 会话：后一次等前一次把原进程结束后再判归属，同一时刻只有一个进程 | PASS |  |
 | 接手未完成时 session/release：等原持有会话的进程退出后才应答 | PASS |  |
 | session/resume 与 prompt 同一次写入：prompt 等接手完成再 --resume，原会话同批的 prompt 另起 | PASS |  |
+| 取消排在别的接手后面、被挡住的 prompt（原会话进程仍挂着）：这一轮只结束一次 | PASS |  |

@@ -391,7 +391,10 @@ async function spawnClaude (s) {
     permissionOwners.delete(token)
     removeMcpConfig(configPath)
     if (s.proc !== proc) return
-    const wasRunning = s.running
+    // Only a turn written to this process ends with it. A prompt held
+    // behind a hand-over (s.running, no turnFinish yet) ends in drainQueue,
+    // once, when cancelled.
+    const wasRunning = s.running && s.turnFinish !== null
     s.proc = null
     if (wasRunning) {
       const reason = s.aborted
