@@ -1,6 +1,6 @@
 # claude-code
 
-node v24.22.1 · darwin/arm64 · 2026-12-09T02:21:37.578Z
+node v24.22.1 · darwin/arm64 · 2026-12-09T02:26:30.034Z
 
 | 步骤 | 结果 | 说明 |
 | --- | --- | --- |
@@ -22,3 +22,4 @@ node v24.22.1 · darwin/arm64 · 2026-12-09T02:21:37.578Z
 | 接手：session/resume{agentSessionId} 接上给的 claude 会话并告知；session/release 结束进程，下一轮再 --resume | PASS |  |
 | 接手别的会话持有的 claude 会话：原会话忙则拒绝；空闲则先结束其进程、解除映射，再由新会话 --resume，原会话下一轮另起 | PASS |  |
 | 连续两次接手同一 claude 会话：后一次等前一次把原进程结束后再判归属，同一时刻只有一个进程 | PASS |  |
+| 接手未完成时 session/release：等原持有会话的进程退出后才应答 | PASS |  |

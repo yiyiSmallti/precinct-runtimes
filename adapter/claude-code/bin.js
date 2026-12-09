@@ -744,6 +744,9 @@ const sdk = createSdkServer({
         const sid = String(params.sessionId || '')
         const s = sessions.get(sid)
         if (s) {
+          // A hand-over under way may still be ending the former owner's
+          // process: released means no process holds the claude session.
+          while (s.adopting) await s.adopting
           if (s.running || s.queue.length > 0) {
             throw Object.assign(new Error(`session busy: ${sid}`), { code: -32002 })
           }

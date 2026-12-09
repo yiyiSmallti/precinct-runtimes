@@ -782,5 +782,17 @@ await scenario('连续两次接手同一 claude 会话：后一次等前一次�
   assert.equal(map().b, undefined)
 })
 
+await scenario('接手未完成时 session/release：等原持有会话的进程退出后才应答', 'plain', async ({ state, start, entries }) => {
+  const { drv, prompt, wait } = await start({ FAKE_SIGTERM_DELAY_MS: '800' }, 'anthropic', ['--native'])
+  await prompt('a', 'one')
+  await wait('a')
+  const taken = JSON.parse(fs.readFileSync(path.join(state, 'session-map.json'), 'utf8')).a
+  const owner = entries().filter(e => e.kind === 'spawn').at(-1)
+  const adopted = drv.call('session/resume', { sessionId: 'b', agentSessionId: taken })
+  await drv.call('session/release', { sessionId: 'b' })
+  assert(entries().some(e => e.kind === 'exit' && e.pid === owner.pid), "session/release answered while the former owner's process still ran")
+  await adopted
+})
+
 report.write(`node ${process.version} · ${process.platform}/${process.arch} · ${new Date().toISOString()}`)
 process.exit(report.failures ? 1 : 0)
