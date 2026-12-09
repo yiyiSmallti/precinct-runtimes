@@ -51,6 +51,7 @@ Charter 协议要求子代理不拿插件工具，但 Codex 和 Claude Code 的�
 ```sh
 TMPDIR=/private/tmp node e2e/mcp.test.mjs
 TMPDIR=/private/tmp node e2e/claude-code.test.mjs
+TMPDIR=/private/tmp node e2e/codex-handover.test.mjs
 ```
 
 `mcp.test.mjs` 使用 PATH 中的真实 Pi/Codex、本地假模型 HTTP 服务和无依赖 Node stdio MCP fixture；可用 `MCP_TEST_PI`、`MCP_TEST_CODEX` 指定二进制。`MCP_TEST_MODULES` 指向含 `@earendil-works/pi-ai` 的 `node_modules`（默认 `/tmp/piai-fixture/node_modules`），用于测试采样和模型协议转换；生产环境由宿主设置 `ALCOVE_RUNTIME_MODULES`。报告写入 `e2e/report/mcp.md`，其中记录复现命令和本次进程/协议证据目录。
