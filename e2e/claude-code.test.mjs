@@ -247,11 +247,11 @@ function cleanup (res, bridge) {
     if (!err) {
       const argv = (res) => res.entries.find((e) => e.kind === 'spawn')?.argv?.join(' ') || ''
       if (!argv(full).includes('--permission-mode bypassPermissions')) throw new Error('full: no bypassPermissions in ' + argv(full))
-      if (argv(ask).includes('--permission-mode')) throw new Error('ask: a permission mode in ' + argv(ask))
+      if (!argv(ask).includes('--permission-mode default')) throw new Error('ask: no default permission mode in ' + argv(ask))
       if (ask.seen.length !== 1) throw new Error(`ask: bridge saw ${ask.seen.length} asks`)
     }
   } catch (e) { err = e }
-  report.step('档位：完全放行带 --permission-mode bypassPermissions；确认每一步照旧经权限工具问桥', err, '')
+  report.step('档位：完全放行带 --permission-mode bypassPermissions；确认每一步带 --permission-mode default 并经权限工具问桥', err, '')
   cleanup(full); cleanup(ask)
 }
 

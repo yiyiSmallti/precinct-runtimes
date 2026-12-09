@@ -334,6 +334,9 @@ function sessionArgs (s, mcpConfigPath) {
   // turn on or off).
   if (readDirs.length) args.push('--settings', JSON.stringify({ sandbox: { filesystem: { denyWrite: readDirs } } }))
   if (PERMISSION === 'full') args.push('--permission-mode', 'bypassPermissions')
+  // Confirm every step whatever mode the user saved (acceptEdits, bypass): every edit and command asks through the
+  // permission tool. Allow rules a native user saved still apply; managed sessions load no user settings.
+  else if (PERMISSION === 'ask') args.push('--permission-mode', 'default')
   // Claude's subagents inherit the CLI's MCP servers and cannot be filtered
   // per server; they keep plugin tools rather than losing subagents and
   // skills altogether (Charter protocols, 插件 MCP 与宿主调用).

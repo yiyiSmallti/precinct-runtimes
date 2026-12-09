@@ -172,7 +172,8 @@ function threadSandbox () {
 }
 
 function threadApprovals () {
-  return PERMISSION === 'full' ? 'never' : 'on-request'
+  // ask: every command but known-safe reads is asked about (untrusted); on-request leaves it to the model.
+  return PERMISSION === 'full' ? 'never' : PERMISSION === 'ask' ? 'untrusted' : 'on-request'
 }
 
 async function buildDynamicTools (s) {
