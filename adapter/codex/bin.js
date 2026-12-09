@@ -636,7 +636,8 @@ function getOrCreateSession (sid) {
       activeTurnId: null,
       approvalAbort: null,
       turnFinish: null,
-      adopting: null,
+      adopting: new Set(),
+      held: false,
       queue: [],
       waiters: []
     }
@@ -764,7 +765,14 @@ async function drainQueue (s) {
         emitDurable(s, 'session/title', { title: item.text.trim().split('\n')[0].slice(0, 60) })
       }
       // A hand-over under way decides which thread this turn runs on.
-      while (s.adopting) await s.adopting
+      while (s.adopting.size > 0) {
+        s.held = true
+        try {
+          await Promise.all(s.adopting)
+        } finally {
+          s.held = false
+        }
+      }
       if (s.aborted) {
         emitDurable(s, 'turn/end', { reason: { kind: 'aborted', by: 'user' } })
         continue
@@ -797,31 +805,57 @@ async function drainQueue (s) {
 // adoptThread hands session sid the Codex thread agent (ADR 0011/0014):
 // that thread or an error, never a fresh one; a thread another session is
 // at work on is refused, an idle one taken from it.
+//
+// The sessions involved are held from the moment the request arrives: a
+// prompt sent right behind it waits for the hand-over instead of starting a
+// turn on a thread about to be unloaded or moved, and is not counted as
+// work (see busy). Hand-overs then run one at a time, so two never both
+// take the thread.
 let adoptions = Promise.resolve()
-async function adoptThread (sid, agent) {
+function adoptThread (sid, agent) {
   const s = getOrCreateSession(sid)
-  const owner = threadToSession.get(agent)
-  const o = owner && owner !== sid ? sessions.get(owner) : null
-  const owned = o && o.threadId === agent // not a stale reverse mapping
-  if (owned && (o.running || o.queue.length > 0)) {
-    // Its events would go astray.
-    throw Object.assign(new Error(`thread busy in session ${owner}`), { code: -32002 })
-  }
-  if (s.threadId !== agent && (s.running || s.queue.length > 0)) {
-    throw Object.assign(new Error(`session busy: ${sid}`), { code: -32002 })
-  }
-  // Prompts to either session wait until the thread changed hands: one
-  // started meanwhile would run on a thread about to be unloaded or moved.
+  const o = threadOwner(sid, agent)
+  checkAdoptable(s, agent, o)
   let done
-  const adopting = new Promise((resolve) => { done = resolve })
-  const held = owned ? [s, o] : [s]
-  for (const x of held) x.adopting = adopting
-  try {
-    return await moveThread(s, agent, owned ? o : null)
-  } finally {
-    for (const x of held) if (x.adopting === adopting) x.adopting = null
+  const barrier = new Promise((resolve) => { done = resolve })
+  const held = o ? [s, o] : [s]
+  for (const x of held) x.adopting.add(barrier)
+  const turn = adoptions.then(() => {
+    const owner = threadOwner(sid, agent)
+    checkAdoptable(s, agent, owner)
+    return moveThread(s, agent, owner)
+  })
+  adoptions = turn.catch(() => {})
+  const lift = () => {
+    for (const x of held) x.adopting.delete(barrier)
     done()
   }
+  turn.then(lift, lift)
+  return turn
+}
+
+// threadOwner: the other session running thread agent, if any (not a stale
+// reverse mapping).
+function threadOwner (sid, agent) {
+  const owner = threadToSession.get(agent)
+  const o = owner && owner !== sid ? sessions.get(owner) : null
+  return o && o.threadId === agent ? o : null
+}
+
+function checkAdoptable (s, agent, o) {
+  if (o && busy(o)) {
+    // Its events would go astray.
+    throw Object.assign(new Error(`thread busy in session ${o.id}`), { code: -32002 })
+  }
+  if (s.threadId !== agent && busy(s)) {
+    throw Object.assign(new Error(`session busy: ${s.id}`), { code: -32002 })
+  }
+}
+
+// busy: at work, or with prompts that came before any hand-over now holding
+// the session (those held by one wait for it and do not count).
+function busy (x) {
+  return (x.running || x.queue.length > 0) && !x.held
 }
 
 async function moveThread (s, agent, o) {
@@ -875,10 +909,7 @@ const sdk = createSdkServer({
         const sid = String(params.sessionId || '')
         const agent = typeof params.agentSessionId === 'string' ? params.agentSessionId : ''
         if (sid && agent) {
-          // One adoption at a time: two must not both take the thread.
-          const turn = adoptions.then(() => adoptThread(sid, agent))
-          adoptions = turn.catch(() => {})
-          return await turn
+          return await adoptThread(sid, agent)
         }
         if (!sid || !sessionMap[sid]) {
           throw Object.assign(new Error(`session not found: ${sid}`), { code: -32004 })
@@ -894,7 +925,7 @@ const sdk = createSdkServer({
         const sid = String(params.sessionId || '')
         const s = sessions.get(sid)
         if (s) {
-          while (s.adopting) await s.adopting
+          while (s.adopting.size > 0) await Promise.all(s.adopting)
           if (s.running || s.queue.length > 0) {
             throw Object.assign(new Error(`session busy: ${sid}`), { code: -32002 })
           }

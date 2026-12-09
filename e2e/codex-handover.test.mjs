@@ -10,6 +10,8 @@
 //  3. a prompt to the session losing the thread starts a turn on it while
 //     it changes hands, or keeps running on it afterwards.
 //  4. a thread another session is at work on is taken from it.
+//  5. a prompt in the same stdin chunk as the hand-over overtakes it before
+//     the adoption holds the sessions.
 // Run: node e2e/codex-handover.test.mjs   (report: e2e/report/codex-handover.md)
 // CODEX_ADAPTER points at another adapter/codex/bin.js (to compare with main).
 import { spawn } from 'node:child_process'
@@ -58,17 +60,23 @@ function driveAdapter (env) {
     }
   })
   child.stderr.resume()
-  const call = (method, params) => {
-    const id = ++nextId
-    return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject })
-      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
+  // together sends several requests in one write, as one stdin chunk.
+  const together = (...reqs) => {
+    let out = ''
+    const answers = reqs.map(([method, params]) => {
+      const id = ++nextId
+      out += JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'
+      return new Promise((resolve, reject) => pending.set(id, { resolve, reject }))
     })
+    child.stdin.write(out)
+    return answers
   }
+  const call = (method, params) => together([method, params])[0]
   return {
     child,
     events,
     call,
+    together,
     prompt: (sid, text) => call('session/prompt', { sessionId: sid, contentBlocks: [{ type: 'text', text }] }),
     wait: (sid) => within(call('session/wait', { sessionId: sid }), 5000, `session/wait ${sid}`),
     turnEnds: (sid) => events.filter(e => e.sessionId === sid && e.event.type === 'turn/end').map(e => e.event.data.reason.kind)
@@ -145,6 +153,30 @@ await scenario('线程正被别的会话跑着：拒绝接手（-32002），那�
   await assert.rejects(drv.call('session/resume', { sessionId: 'd', agentSessionId: thread }), e => e.code === -32002)
   await drv.wait('c')
   assert.deepEqual(drv.turnEnds('c'), ['completed'])
+})
+
+await scenario('session/resume 与 prompt 同一次写入：prompt 不抢在接手前，接手成功且在接手的线程上开 turn；原会话同批的 prompt 另起新线程', async ({ drv, calls, state }) => {
+  await drv.prompt('a', 'a1')
+  await drv.wait('a')
+  const taken = calls().find(c => c.method === 'turn/start').threadId
+  await drv.prompt('s', 's1')
+  await drv.wait('s')
+  const [adopted, p1, p2] = drv.together(
+    ['session/resume', { sessionId: 's', agentSessionId: taken }],
+    ['session/prompt', { sessionId: 's', contentBlocks: [{ type: 'text', text: 's2' }] }],
+    ['session/prompt', { sessionId: 'a', contentBlocks: [{ type: 'text', text: 'a2' }] }]
+  )
+  assert.deepEqual(await within(adopted, 5000, 'session/resume'), { sessionId: 's', agentSessionId: taken })
+  await Promise.all([p1, p2])
+  await drv.wait('s')
+  await drv.wait('a')
+  const log = calls()
+  assert.equal(log.find(c => c.method === 'turn/start' && c.text === 's2')?.threadId, taken)
+  const a2 = log.find(c => c.method === 'turn/start' && c.text === 'a2')
+  assert(a2 && a2.threadId !== taken, `session a still ran on the taken thread ${a2?.threadId}`)
+  assert.deepEqual(drv.turnEnds('s'), ['completed', 'completed'])
+  assert.deepEqual(drv.turnEnds('a'), ['completed', 'completed'])
+  assert.equal(JSON.parse(fs.readFileSync(path.join(state, 'session-map.json'), 'utf8')).s, taken)
 })
 
 report.write(`node ${process.version} · ${process.platform}/${process.arch} · ${new Date().toISOString()}`)

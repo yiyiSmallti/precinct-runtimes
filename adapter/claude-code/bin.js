@@ -420,19 +420,46 @@ async function releaseProc (s) {
 // adoptClaudeSession hands Alcove session sid the claude session agent (ADR
 // 0011/0014). A claude session runs in at most one process: another Alcove
 // session holding it is refused while at work, and when idle loses it — its
-// process ends and its mapping goes — before sid may resume it. One
-// hand-over at a time: the next one judges ownership only after the
-// previous one's processes are gone, so an owner still waiting on a
-// release never looks idle and empty-handed.
+// process ends and its mapping goes — before sid may resume it.
+//
+// The sessions involved are held from the moment the request arrives: a
+// prompt sent right behind it waits for the hand-over instead of overtaking
+// it, and is not counted as work (see busy). Hand-overs then run one at a
+// time, each judging ownership only after the previous one's processes are
+// gone, so an owner still waiting on a release never looks idle.
 let adoptions = Promise.resolve()
 function adoptClaudeSession (sid, agent) {
-  const turn = adoptions.then(() => moveClaudeSession(sid, agent))
+  const s = getOrCreateSession(sid)
+  if (s.claudeSessionId !== agent && busy(s)) {
+    throw Object.assign(new Error(`session busy: ${sid}`), { code: -32002 })
+  }
+  const held = [s]
+  for (const osid of claudeOwners(sid, agent)) {
+    const o = sessions.get(osid)
+    if (!o) continue
+    if (busy(o)) throw Object.assign(new Error(`claude session busy in session ${osid}`), { code: -32002 })
+    held.push(o)
+  }
+  let done
+  const barrier = new Promise((resolve) => { done = resolve })
+  for (const x of held) x.adopting.add(barrier)
+  const turn = adoptions.then(() => moveClaudeSession(s, agent))
   adoptions = turn.catch(() => {})
+  const lift = () => {
+    for (const x of held) x.adopting.delete(barrier)
+    done()
+  }
+  turn.then(lift, lift)
   return turn
 }
 
-async function moveClaudeSession (sid, agent) {
-  const s = getOrCreateSession(sid)
+// busy: at work, or with prompts that came before any hand-over now holding
+// the session (those held by one wait for it and do not count).
+function busy (x) {
+  return (x.running || x.queue.length > 0) && !x.held
+}
+
+function claudeOwners (sid, agent) {
   const owners = new Set()
   for (const [osid, cid] of Object.entries(sessionMap)) {
     if (osid !== sid && cid === agent) owners.add(osid)
@@ -440,20 +467,25 @@ async function moveClaudeSession (sid, agent) {
   for (const o of sessions.values()) {
     if (o.id !== sid && o.claudeSessionId === agent) owners.add(o.id)
   }
+  return owners
+}
+
+async function moveClaudeSession (s, agent) {
+  const sid = s.id
+  const owners = claudeOwners(sid, agent)
   for (const osid of owners) {
     const o = sessions.get(osid)
-    if (o && (o.running || o.queue.length > 0)) {
+    if (o && busy(o)) {
       throw Object.assign(new Error(`claude session busy in session ${osid}`), { code: -32002 })
     }
   }
   const switching = s.claudeSessionId !== agent
-  if (switching && (s.running || s.queue.length > 0)) {
+  if (switching && busy(s)) {
     throw Object.assign(new Error(`session busy: ${sid}`), { code: -32002 })
   }
   if (!switching && owners.size === 0) return
-  // Ids change before any wait: a prompt arriving meanwhile spawns with the
-  // new one, and the former owner's next prompt starts a claude session of
-  // its own.
+  // Ids change before any wait: a held prompt spawns with the new one, and
+  // the former owner's next prompt starts a claude session of its own.
   const ending = []
   for (const osid of owners) {
     delete sessionMap[osid]
@@ -470,15 +502,7 @@ async function moveClaudeSession (sid, agent) {
   }
   sessionMap[sid] = agent
   saveSessionMap(sessionMap)
-  let done
-  const adopting = new Promise((resolve) => { done = resolve })
-  s.adopting = adopting
-  try {
-    await Promise.all(ending.map(releaseProc))
-  } finally {
-    if (s.adopting === adopting) s.adopting = null
-    done()
-  }
+  await Promise.all(ending.map(releaseProc))
 }
 
 function getOrCreateSession (sid) {
@@ -501,7 +525,8 @@ function getOrCreateSession (sid) {
       turnFinish: null,
       proc: null,
       releasing: null,
-      adopting: null,
+      adopting: new Set(),
+      held: false,
       queue: [],
       waiters: []
     }
@@ -665,7 +690,18 @@ async function drainQueue (s) {
       }
       // A release or hand-over under way ends its processes first: never
       // two at once on one claude session.
-      while (s.releasing || s.adopting) await (s.releasing || s.adopting)
+      while (s.releasing || s.adopting.size > 0) {
+        if (s.adopting.size === 0) {
+          await s.releasing
+          continue
+        }
+        s.held = true
+        try {
+          await Promise.all(s.adopting)
+        } finally {
+          s.held = false
+        }
+      }
       if (s.aborted) throw Object.assign(new Error('cancelled'), { aborted: true })
       if (!s.proc) {
         await spawnClaude(s)
@@ -746,7 +782,7 @@ const sdk = createSdkServer({
         if (s) {
           // A hand-over under way may still be ending the former owner's
           // process: released means no process holds the claude session.
-          while (s.adopting) await s.adopting
+          while (s.adopting.size > 0) await Promise.all(s.adopting)
           if (s.running || s.queue.length > 0) {
             throw Object.assign(new Error(`session busy: ${sid}`), { code: -32002 })
           }

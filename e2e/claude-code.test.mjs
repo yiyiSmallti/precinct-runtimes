@@ -113,11 +113,18 @@ function driveAdapter ({ env = {}, args = [] } = {}) {
     statuses,
     stderr: () => errBuf,
     call (method, params) {
-      const id = ++nextId
-      return new Promise((resolve, reject) => {
-        pending.set(id, { resolve, reject })
-        child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n')
+      return this.together([method, params])[0]
+    },
+    // together sends several requests in one write, as one stdin chunk.
+    together (...reqs) {
+      let out = ''
+      const answers = reqs.map(([method, params]) => {
+        const id = ++nextId
+        out += JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n'
+        return new Promise((resolve, reject) => pending.set(id, { resolve, reject }))
       })
+      child.stdin.write(out)
+      return answers
     },
     kill () { try { child.kill() } catch {} }
   }
@@ -792,6 +799,33 @@ await scenario('接手未完成时 session/release：等原持有会话的进程
   await drv.call('session/release', { sessionId: 'b' })
   assert(entries().some(e => e.kind === 'exit' && e.pid === owner.pid), "session/release answered while the former owner's process still ran")
   await adopted
+})
+
+await scenario('session/resume 与 prompt 同一次写入：prompt 等接手完成再 --resume，原会话同批的 prompt 另起', 'plain', async ({ state, start, entries }) => {
+  const { drv, prompt, wait } = await start({ FAKE_SIGTERM_DELAY_MS: '300' }, 'anthropic', ['--native'])
+  const map = () => JSON.parse(fs.readFileSync(path.join(state, 'session-map.json'), 'utf8'))
+  await prompt('a', 'one')
+  await wait('a')
+  const taken = map().a
+  const owner = entries().filter(e => e.kind === 'spawn').at(-1)
+  const text = (t) => ({ contentBlocks: [{ type: 'text', text: t }] })
+  const [adopted, pb, pa] = drv.together(
+    ['session/resume', { sessionId: 'b', agentSessionId: taken }],
+    ['session/prompt', { sessionId: 'b', ...text('two') }],
+    ['session/prompt', { sessionId: 'a', ...text('three') }]
+  )
+  assert.deepEqual(await adopted, { sessionId: 'b', agentSessionId: taken })
+  await Promise.all([pb, pa])
+  await wait('b')
+  await wait('a')
+  const spawns = entries().filter(e => e.kind === 'spawn' && e.pid !== owner.pid)
+  const resumed = spawns.filter(e => e.argv.includes('--resume'))
+  assert.equal(resumed.length, 1, `spawns ${JSON.stringify(spawns.map(e => e.argv.slice(e.argv.indexOf('--resume'))))}`)
+  assert.equal(resumed[0].argv[resumed[0].argv.indexOf('--resume') + 1], taken)
+  const ended = entries().find(e => e.kind === 'exit' && e.pid === owner.pid)
+  assert(ended && ended.at <= resumed[0].at, 'two processes held the claude session at once')
+  assert.equal(map().b, taken)
+  assert(map().a && map().a !== taken)
 })
 
 report.write(`node ${process.version} · ${process.platform}/${process.arch} · ${new Date().toISOString()}`)
