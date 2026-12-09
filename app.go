@@ -276,6 +276,9 @@ func (a *app) syncRegistration() error {
 		Command:  a.selfExe,
 		Args:     []string{"adapter"},
 		ReadOnly: a.provider.Kind != "dsh",
+		// The tiers the adapter keeps to under ALCOVE_PERMISSION (ADR 0018);
+		// dsh's sandbox modes are not mapped yet.
+		Permissions: providerPermissions(a.provider.Kind),
 		Env: map[string]string{
 			"PRECINCT_RUNTIME_BIN":      exePath,
 			"PRECINCT_RUNTIME_DATA_DIR": a.store.dataDir,
@@ -306,12 +309,23 @@ func claudeNativeRegistration(selfExe, exePath string) alcove.RuntimeRegistratio
 		Title:    "Claude Code（本机）",
 		Command:  selfExe,
 		Args:     []string{"adapter", "--native"},
-		Mode:     "native",
-		ReadOnly: true,
+		Mode:        "native",
+		ReadOnly:    true,
+		Permissions: providerPermissions("claude-code"),
 		Env: map[string]string{
 			"PRECINCT_RUNTIME_BIN": exePath,
 		},
 	}
+}
+
+// providerPermissions are the tiers besides workspace and read-only an
+// adapter keeps to (ADR 0018 决定 2).
+func providerPermissions(kind string) []string {
+	switch kind {
+	case "codex", "claude-code", "pi":
+		return []string{"ask", "full"}
+	}
+	return nil
 }
 
 // nativeStatus is why codex-native is or is not registered, for the
@@ -360,8 +374,9 @@ func (a *app) syncNativeRegistration() {
 		Title:    "Codex（本机）",
 		Command:  a.selfExe,
 		Args:     []string{"adapter", "--native"},
-		Mode:     "native",
-		ReadOnly: true,
+		Mode:        "native",
+		ReadOnly:    true,
+		Permissions: providerPermissions("codex"),
 		Env: map[string]string{
 			"PRECINCT_RUNTIME_BIN": exe,
 		},

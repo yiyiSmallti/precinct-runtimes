@@ -25,6 +25,10 @@ import { startResponsesProxy } from './responses-proxy.js'
 // writes nothing into ~/.codex and injects no SOUL, context or model.
 const NATIVE = process.argv.includes('--native')
 const READ_ONLY = process.env.ALCOVE_READ_ONLY === '1'
+// The task's tier (ADR 0018): read-only, ask (every write and command is
+// asked about: the read-only sandbox escalates each one), workspace (the
+// default) or full (no sandbox, nothing asked).
+const PERMISSION = READ_ONLY ? 'read-only' : (process.env.ALCOVE_PERMISSION || 'workspace')
 const codexBin = process.env.PRECINCT_RUNTIME_BIN
 const stateRoot = process.env.PRECINCT_RUNTIME_STATE || path.join(os.tmpdir(), 'alcove-codex-state')
 
@@ -160,7 +164,16 @@ async function prepareCodexConfig () {
 }
 
 function threadSandbox () {
-  return READ_ONLY ? 'read-only' : 'workspace-write'
+  switch (PERMISSION) {
+    case 'read-only': case 'ask': return 'read-only'
+    case 'full': return 'danger-full-access'
+    default: return 'workspace-write'
+  }
+}
+
+function threadApprovals () {
+  // ask: every command but known-safe reads is asked about (untrusted); on-request leaves it to the model.
+  return PERMISSION === 'full' ? 'never' : PERMISSION === 'ask' ? 'untrusted' : 'on-request'
 }
 
 async function buildDynamicTools (s) {
@@ -707,7 +720,7 @@ async function ensureSessionThread (s, { strict = false } = {}) {
         cwd: s.cwd,
         ...(NATIVE ? {} : { model: defaultModel, modelProvider: providerName }),
         sandbox: threadSandbox(),
-        approvalPolicy: 'on-request',
+        approvalPolicy: threadApprovals(),
         approvalsReviewer: 'user',
         developerInstructions: devInstructions
       })
@@ -727,7 +740,7 @@ async function ensureSessionThread (s, { strict = false } = {}) {
     cwd: s.cwd,
     ...(NATIVE ? {} : { model: defaultModel, modelProvider: providerName }),
     sandbox: threadSandbox(),
-    approvalPolicy: 'on-request',
+    approvalPolicy: threadApprovals(),
     approvalsReviewer: 'user',
     developerInstructions: devInstructions,
     dynamicTools: await buildDynamicTools(s)

@@ -23,7 +23,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: yiyiSmallti/precinct-dovetail
-          ref: ab5acf19b7472921815eae4a52e27a2c17e53789
+          ref: 928d8d3eda3df0c56df5f7769fa82beb8d7a5329
           path: precinct-dovetail-runtimes
       - uses: actions/setup-go@v5
         with:
