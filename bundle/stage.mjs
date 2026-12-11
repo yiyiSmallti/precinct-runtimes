@@ -6,7 +6,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const repoRoot = path.resolve(__dirname, '..')
 const [destination, versionOverride, ...selected] = process.argv.slice(2)
 const providers = JSON.parse(readFileSync(path.join(repoRoot, 'providers.json'), 'utf8'))
-const versions = { pi: '0.2.0', codex: '0.2.0', 'claude-code': '0.2.0', dsh: '0.1.0' }
+const versions = { pi: '0.2.1', codex: '0.2.1', 'claude-code': '0.2.0', dsh: '0.1.0' }
 const targets = selected.length > 0 ? selected : Object.keys(providers)
 
 for (const id of targets) {
