@@ -21,12 +21,26 @@ import (
 const settingsID = "runtime"
 
 type pluginPrefs struct {
-	Source      string `json:"source,omitempty"`      // "managed" (default) | "local"
+	Source      string `json:"source,omitempty"`      // "managed" | "local"; unset: see app.effectiveSource
 	CommandPath string `json:"commandPath,omitempty"` // explicit local path or "" to auto-locate
 }
 
-func (p pluginPrefs) effectiveSource() string {
-	if p.Source == "local" {
+// effectiveSource is where the binary comes from. Unset, a managed copy
+// already installed (or its broken state) stays in use; otherwise a command the user already has
+// (installed from 设置 › Agent, say) is reused rather than downloading a
+// second copy of the same agent.
+func (a *app) effectiveSource(p pluginPrefs) string {
+	switch p.Source {
+	case "local", "managed":
+		return p.Source
+	}
+	if a.provider.Kind == "dsh" || (a.provider.ManagedDownload != nil && !*a.provider.ManagedDownload) {
+		return "managed"
+	}
+	if cur, err := a.store.current(); err != nil || cur.absolute != "" {
+		return "managed" // a managed copy, even a broken one, says so itself
+	}
+	if _, err := locateLocalCommand(a.provider.Command); err == nil {
 		return "local"
 	}
 	return "managed"
@@ -99,7 +113,7 @@ func (a *app) resolveBinary(prefs pluginPrefs) (exePath, summary string, err err
 		// only source, and its version must be supported.
 		return a.resolveLocalChecked(prefs)
 	}
-	if prefs.effectiveSource() == "local" {
+	if a.effectiveSource(prefs) == "local" {
 		if a.provider.Kind == "dsh" {
 			return a.resolveLocalChecked(prefs)
 		}
@@ -621,10 +635,10 @@ func (a *app) page() settingsPage {
 				ID:    "source",
 				Type:  "select",
 				Label: "二进制来源",
-				Help:  "默认在 Alcove 数据目录内下载经 SHA-256 校验的独立版本；也可复用本机已安装的命令。",
-				Value: prefs.effectiveSource(),
+				Help:  "本机已装 " + a.provider.Command + " 时默认直接复用；没装时在 Alcove 数据目录内下载经 SHA-256 校验的独立版本。",
+				Value: a.effectiveSource(prefs),
 				Options: []fieldOption{
-					{Value: "managed", Label: "托管安装（推荐，SHA-256 校验）"},
+					{Value: "managed", Label: "托管安装（SHA-256 校验）"},
 					{Value: "local", Label: "复用本机已安装的 " + a.provider.Command},
 				},
 			},
@@ -640,7 +654,7 @@ func (a *app) page() settingsPage {
 	}
 
 	if a.provider.Kind == "dsh" {
-		if pin.Version == "" && prefs.effectiveSource() == "managed" && exe == "" && resolveErr == nil {
+		if pin.Version == "" && a.effectiveSource(prefs) == "managed" && exe == "" && resolveErr == nil {
 			summary = "dsh 托管归档尚未发布。"
 		}
 		srcSection.Description = summary + "\ndsh 数据目录：" + filepath.Join(a.store.dataDir, "dsh")
