@@ -114,6 +114,63 @@ class Peer {
 // stdout is reserved for the SDK protocol; diagnostics go to stderr.
 const warn = (msg) => process.stderr.write(`alcove-bridge: ${msg}\n`)
 
+// The ChatGPT (Codex) subscription is signed in on Alcove's side; its grant
+// arrives as ALCOVE_CHATGPT_GRANT and becomes the credential record pi-ai's
+// openai-codex route authenticates with (llm-pi-ai's own sign-in writes the
+// same record). The runtime renews the record from then on, so a seed only
+// fills in what is missing, expired, or for another account — never the
+// runtime's own fresher copy of the same account. "logout" removes it.
+const CHATGPT_RECORD = 'llm-pi-ai/openai-codex'
+const CHATGPT_ENV = 'ALCOVE_CHATGPT_GRANT'
+
+function chatgptGrant (ctx) {
+  const raw = process.env[CHATGPT_ENV]
+  if (!raw) return
+  // The tokens must not reach tools or child processes.
+  delete process.env[CHATGPT_ENV]
+  ctx.inject(['credentials'], (ctx) => {
+    const fail = (msg) => warn(`chatgpt grant: ${msg}`)
+    const store = ctx.credentials
+    ;(async () => {
+      try {
+        if (raw === 'logout') {
+          await store.deleteRecord(CHATGPT_RECORD)
+          return
+        }
+        let grant
+        try {
+          grant = JSON.parse(raw)
+        } catch {
+          return fail('ALCOVE_CHATGPT_GRANT is not JSON')
+        }
+        const payload = {
+          type: 'oauth',
+          access: grant.access,
+          refresh: grant.refresh,
+          expires: grant.expires,
+          accountId: grant.accountId
+        }
+        if (!payload.access || !payload.refresh || !payload.accountId) return fail('grant is incomplete')
+        await store.modifyRecord(CHATGPT_RECORD, (current) => {
+          if (current?.kind === 'grant') {
+            const have = current.payload ?? {}
+            if (have.accountId === payload.accountId &&
+                typeof have.expires === 'number' && have.expires > Date.now() + 120000 &&
+                have.refresh !== payload.refresh) {
+              // This account's sign-in was renewed after Alcove's copy was
+              // taken: its tokens are the newer ones.
+              return undefined
+            }
+          }
+          return { kind: 'grant', payload }
+        })
+      } catch (err) {
+        fail(err?.message ?? String(err))
+      }
+    })()
+  })
+}
+
 function connect (endpoint, token, serve, onNotify) {
   return new Promise((resolve) => {
     const socket = net.connect(endpoint)
@@ -967,6 +1024,7 @@ function searchAPI (ctx) {
 }
 
 export function apply (ctx) {
+  chatgptGrant(ctx)
   soulIdentity(ctx)
   searchAPI(ctx)
   personalProfile(ctx)

@@ -74,6 +74,11 @@
         return routes;
       })({
         openai: { apiKeyEnv: 'OPENAI_API_KEY' },
+        // The ChatGPT (Codex) subscription: a catalog route whose own auth
+        // is pi-ai's Codex OAuth. No apiKeyEnv: its credential is the
+        // record the bridge seeds from ALCOVE_CHATGPT_GRANT, and the
+        // runtime renews it from then on.
+        'openai-codex': { displayName: 'ChatGPT（Codex 订阅）' },
         anthropic: { apiKeyEnv: 'ANTHROPIC_API_KEY' },
         google: { apiKeyEnv: 'GEMINI_API_KEY' },
         xai: { apiKeyEnv: 'XAI_API_KEY' },
