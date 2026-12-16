@@ -371,7 +371,7 @@ export class McpClient {
   }
 }
 
-export function createMcpSampler (getRoute) {
+export function createMcpSampler (getRoute, transport = createPiAiRegistry) {
   let registryPromise
   return async (params, signal) => {
     if (!Number.isInteger(params?.maxTokens) || params.maxTokens <= 0 || !Array.isArray(params.messages)) {
@@ -389,10 +389,10 @@ export function createMcpSampler (getRoute) {
         } : {})
       }
     })
-    registryPromise ??= createPiAiRegistry()
+    const { providerId, modelId } = getRoute()
+    registryPromise ??= transport(providerId)
     const { registry, resolveModel } = await registryPromise
     if (signal.aborted) throw aborted()
-    const { providerId, modelId } = getRoute()
     const model = { ...resolveModel(providerId, modelId), reasoning: false }
     for (const message of messages) {
       if (message.role === 'assistant') Object.assign(message, { api: model.api, provider: model.provider, model: model.id })

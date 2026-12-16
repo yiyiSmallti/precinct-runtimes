@@ -23,7 +23,7 @@ function fakeCodex (dir, versionOutput) {
   return writeNodeCommand(dir, 'codex', `console.log(${JSON.stringify(versionOutput)})\n`)
 }
 
-async function gateCase (name, versionOutput, wantNative, fresh = false) {
+async function gateCase (name, versionOutput, wantNative, source = 'local') {
   const work = tmpdir('codex-gate-')
   const binDir = path.join(work, 'bin')
   fs.mkdirSync(binDir)
@@ -33,7 +33,7 @@ async function gateCase (name, versionOutput, wantNative, fresh = false) {
     ALCOVE_DATA_DIR: dataDir,
     PATH: binDir + path.delimiter + (process.env.PATH || '')
   }
-  const localPrefs = fresh ? {} : { value: { source: 'local', commandPath: fake } }
+  const localPrefs = source ? { value: { source, ...(source === 'local' && { commandPath: fake }) } } : {}
   const h = hostHarness(sidecar, {
     env,
     answers: { 'settings.read': localPrefs, 'settings.write': {} }
@@ -47,7 +47,13 @@ async function gateCase (name, versionOutput, wantNative, fresh = false) {
     await h.waitFor(() => h.registrations.some((r) => r.kind === 'codex-native'), 4000).catch(() => {})
     const kinds = h.registrations.map((r) => r.kind)
     const hasNative = kinds.includes('codex-native')
-    if (fresh && kinds.includes('codex')) throw new Error('unexpected managed registration')
+    const managed = h.registrations.find(r => r.kind === 'codex')
+    if (source === 'managed') {
+      if (managed) throw new Error('managed install requested but unavailable')
+    } else if (!managed || fs.realpathSync(managed.env.PRECINCT_RUNTIME_BIN) !== fs.realpathSync(fake) ||
+      managed.mode === 'native' || managed.args.includes('--native')) {
+      throw new Error('managed mode did not reuse the selected executable with Alcove configuration')
+    }
     if (hasNative !== wantNative) {
       throw new Error(`registrations ${kinds}, native ${hasNative}, want ${wantNative}`)
     }
@@ -69,7 +75,8 @@ await gateCase('受支持版本 0.174.0（C4 真实运行验证过）：登记 c
 await gateCase('不受支持版本 0.175.0：不登记 codex-native', 'codex-cli 0.175.0', false)
 await gateCase('不受支持版本 0.170.0：不登记 codex-native', 'codex-cli 0.170.0', false)
 
-await gateCase('默认配置且未安装托管版本：独立登记 codex-native', 'codex-cli 0.173.0', true, true)
+await gateCase('未指定来源且未安装托管版本时复用本机命令，托管与本机配置分开', 'codex-cli 0.173.0', true, '')
+await gateCase('明确指定托管安装且未安装时只登记 codex-native', 'codex-cli 0.173.0', true, 'managed')
 
 // a previously registered codex-native is withdrawn once discovery fails
 {

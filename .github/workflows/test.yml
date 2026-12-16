@@ -4,6 +4,9 @@ on:
   pull_request:
     paths:
       - '**.go'
+      - 'adapter/codex/**'
+      - 'adapter/common/**'
+      - 'e2e/codex-chat.test.mjs'
       - 'go.mod'
       - 'go.sum'
       - 'providers.json'
@@ -29,6 +32,12 @@ jobs:
         with:
           go-version-file: runtimes/go.mod
           cache-dependency-path: runtimes/go.sum
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Test Codex custom model transport
+        working-directory: runtimes
+        run: node --test e2e/codex-chat.test.mjs
       - name: Run sidecar tests
         working-directory: runtimes
         run: go test ./...
