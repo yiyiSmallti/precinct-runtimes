@@ -7,7 +7,7 @@ Precinct 系列组件之一，总览与跨项目协议见 [precinct-charter](htt
 ## 结构
 
 - **Go 原生边车**：声明 `runtime_provider` 与 `settings_page` 能力，在 `<数据目录>/managed-runtime/{pi,codex}` 下按平台版本锁（`releases.json`）下载并经 SHA-256 校验后原子切换 `current.json`，或校验复用本机已安装的 `pi` / `codex` 可执行文件，就绪后经 `alcove-plugin/1` 注册对应运行时。
-- **Node 协议适配层**：由 Alcove 随包的 Node 直接运行，一端讲 Alcove 运行时 JSON-RPC 子集与宿主回连协议 `alcove-bridge/1`，另一端驱动 `pi --mode rpc` 或 `codex app-server --listen stdio://`；状态隔离在 `<数据目录>/runtimes/{pi,codex}`，仅使用 Alcove 系统钥匙串 API Key 凭据，统一接入 `workspace-write + ask` 越界审批、提问表单、`SOUL.md`（`Index` 人格）、个人上下文、`oriel/2` 浏览器工具与 `precinct-cli` 技能；当 `Codex` 搭配非 Responses 凭据路由时自动启用进程内随机端口 Bearer 鉴权 `/v1/responses` → `@earendil-works/pi-ai` 转换服务。
+- **Node 协议适配层**：由 Alcove 随包的 Node 直接运行，一端讲 Alcove 运行时 JSON-RPC 子集与宿主回连协议 `alcove-bridge/1`，另一端驱动 `pi --mode rpc` 或 `codex app-server --listen stdio://`；状态隔离在 `<数据目录>/runtimes/{pi,codex}`，仅使用 Alcove 系统钥匙串 API Key 凭据，统一接入 `workspace-write + ask` 越界审批、提问表单、`SOUL.md`（`Index` 人格）、个人上下文、`oriel/2` 浏览器工具与 `precinct-cli` 技能；Codex 托管模式使用 Alcove 选择的服务和模型。OpenAI 与自定义 Responses 路由由 Codex CLI 直连。自定义 Chat Completions 路由由 Codex 插件在本机将 Responses 转为 Chat Completions，直接请求所选服务，MCP 采样使用同一路由。其他需要转换的协议仍通过 `@earendil-works/pi-ai` 适配。
 
 ## dsh 运行时
 
@@ -52,6 +52,7 @@ Charter 协议要求子代理不拿插件工具，但 Codex 和 Claude Code 的�
 TMPDIR=/private/tmp node e2e/mcp.test.mjs
 TMPDIR=/private/tmp node e2e/claude-code.test.mjs
 TMPDIR=/private/tmp node e2e/codex-handover.test.mjs
+MCP_TEST_CODEX="$(command -v codex)" node --test e2e/codex-chat.test.mjs
 ```
 
 `mcp.test.mjs` 使用 PATH 中的真实 Pi/Codex、本地假模型 HTTP 服务和无依赖 Node stdio MCP fixture；可用 `MCP_TEST_PI`、`MCP_TEST_CODEX` 指定二进制。`MCP_TEST_MODULES` 指向含 `@earendil-works/pi-ai` 的 `node_modules`（默认 `/tmp/piai-fixture/node_modules`），用于测试采样和模型协议转换；生产环境由宿主设置 `ALCOVE_RUNTIME_MODULES`。报告写入 `e2e/report/mcp.md`，其中记录复现命令和本次进程/协议证据目录。

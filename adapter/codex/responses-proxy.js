@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto'
 import http from 'node:http'
-import { createPiAiRegistry, repairDsmlArguments } from '../common/piai.js'
+import { codexTransport } from './chat-completions.js'
+import { repairDsmlArguments } from '../common/piai.js'
 
 function extractContentText (content) {
   if (typeof content === 'string') return content
@@ -64,7 +65,8 @@ function convertResponsesInput (payload, providerId, modelId) {
   }
 
   let seenUser = false
-  for (const item of payload.input || []) {
+  const input = typeof payload.input === 'string' ? [{ role: 'user', content: payload.input }] : payload.input
+  for (const item of input || []) {
     if (!item || typeof item !== 'object') continue
     if (item.type === 'message' || (!item.type && item.role)) {
       const role = item.role
@@ -109,7 +111,7 @@ function convertResponsesInput (payload, providerId, modelId) {
     if (item.type === 'function_call') {
       const a = ensureAssistant()
       const callId = item.call_id || item.id || `call_${randomUUID()}`
-      const name = item.name || 'tool'
+      const name = item.namespace ? item.namespace + '__' + item.name : item.name || 'tool'
       callNames.set(callId, name)
       let args = {}
       if (typeof item.arguments === 'string') {
@@ -195,11 +197,7 @@ function convertResponsesInput (payload, providerId, modelId) {
 
 export async function startResponsesProxy ({ getRoute }) {
   const token = randomBytes(24).toString('hex')
-  let piaiPromise
-  const ensureRegistry = () => {
-    piaiPromise ??= createPiAiRegistry()
-    return piaiPromise
-  }
+  let transport
 
   const server = http.createServer(async (req, res) => {
     const auth = req.headers.authorization || ''
@@ -237,10 +235,11 @@ export async function startResponsesProxy ({ getRoute }) {
 
     try {
       const { providerId, modelId, reasoningEffort } = getRoute()
-      const { registry, resolveModel } = await ensureRegistry()
-      const targetModel = resolveModel(providerId, payload.model || modelId)
+      transport ??= codexTransport(providerId)
+      const { registry, resolveModel } = await transport
+      const targetModel = resolveModel(providerId, modelId)
       const { systemPrompt, messages, tools, customToolNames, namespaceMap } = convertResponsesInput(payload, providerId, targetModel.id)
-      const effort = payload.reasoning?.effort || reasoningEffort || undefined
+      const effort = reasoningEffort || (providerId === 'custom' ? undefined : payload.reasoning?.effort)
 
       const respId = `resp_${randomUUID().replace(/-/g, '')}`
       const wantsStream = payload.stream !== false

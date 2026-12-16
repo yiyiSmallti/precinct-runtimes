@@ -19,6 +19,7 @@ import { BROWSER_TOOL_DEFS, connectOriel } from '../common/oriel.js'
 import { createSdkServer } from '../common/sdk-server.js'
 import { resolveLaunch } from '../common/shim.js'
 import { McpClient, readMcpConfig, createMcpSampler } from '../common/mcp.js'
+import { codexTransport } from './chat-completions.js'
 import { startResponsesProxy } from './responses-proxy.js'
 
 // --native (codex-native): the user's own codex, login and config; Alcove
@@ -159,8 +160,19 @@ async function prepareCodexConfig () {
   if (wtGit.length > 0) {
     lines.push('[sandbox_workspace_write]', `writable_roots = [${wtGit.map(tomlStr).join(', ')}]`, '')
   }
-  writeFileSync(path.join(stateRoot, 'config.toml'), lines.join('\n'), { mode: 0o600 })
-  return { providerName, extraEnv, envKey }
+  const config = path.join(stateRoot, 'config.toml')
+  const tmp = config + '.' + randomUUID()
+  writeFileSync(tmp, lines.join('\n'), { mode: 0o600 })
+  renameSync(tmp, config)
+  // Shared history can have several active worktrees. Pin this server's
+  // own route even if another launcher refreshes config.toml concurrently.
+  const prefix = 'model_providers.' + providerName
+  const overrides = [
+    'model=' + tomlStr(defaultModel), 'model_provider=' + tomlStr(providerName),
+    prefix + '.base_url=' + tomlStr(baseUrl), prefix + '.env_key=' + tomlStr(envKey),
+    prefix + '.name="Alcove"', prefix + '.wire_api="responses"'
+  ]
+  return { providerName, extraEnv, envKey, overrides }
 }
 
 function threadSandbox () {
@@ -220,7 +232,7 @@ async function prepareCodexConfigNativeAware () {
 async function ensureAppServer () {
   if (appInitPromise) return appInitPromise
   appInitPromise = (async () => {
-    const { providerName, extraEnv, envKey } = await prepareCodexConfigNativeAware()
+    const { providerName, extraEnv, envKey, overrides } = await prepareCodexConfigNativeAware()
     const childEnv = { ...process.env }
     if (!NATIVE) {
       for (const k of Object.keys(childEnv)) {
@@ -243,6 +255,7 @@ async function ensureAppServer () {
       }
     } else {
       childEnv.CODEX_HOME = stateRoot
+      for (const override of overrides) serverArgs.push('-c', override)
     }
     const launch = resolveLaunch(codexBin)
     const proc = spawn(launch.command, [...launch.args, ...serverArgs], {
@@ -659,7 +672,7 @@ function getOrCreateSession (sid) {
     s.mcp = new McpClient(NATIVE ? {} : mcpConfig, {
       namesFile: path.join(stateRoot, 'mcp-tool-names.json'),
       reservedNames: ['ask_user_question', 'shell', 'shell_command', 'exec_command', 'write_stdin', 'apply_patch', 'read_file', 'list_dir', 'grep_files', 'view_image', 'web', 'update_plan', 'spawn_agent', 'send_input', 'wait_agent', 'close_agent', 'request_user_input', ...(oriel ? BROWSER_TOOL_DEFS.map(d => d.name) : [])],
-      sample: createMcpSampler(() => ({ providerId: s.provider, modelId: s.model }))
+      sample: createMcpSampler(() => ({ providerId: s.provider, modelId: s.model }), codexTransport)
     })
     if (s.threadId) threadToSession.set(s.threadId, sid)
     sessions.set(sid, s)
@@ -914,7 +927,8 @@ const sdk = createSdkServer({
         if (typeof params.provider === 'string' && params.provider) defaultProvider = params.provider
         if (typeof params.model === 'string' && params.model) defaultModel = params.model
         defaultEffort = typeof params.reasoningEffort === 'string' ? params.reasoningEffort : ''
-        await prepareCodexConfig()
+        // Start the proxy only when a thread actually needs the server.
+        // An idle adapter must not overwrite another process's route.
         return {
           serverInfo: { name: '@precinct/codex', version: '0.1.0' },
           capabilities: {}
