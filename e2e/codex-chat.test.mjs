@@ -12,10 +12,19 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { startResponsesProxy } from '../adapter/codex/responses-proxy.js'
 import { codexTransport } from '../adapter/codex/chat-completions.js'
+import { buildAlcoveInstructions } from '../adapter/common/context.js'
 import { createMcpSampler } from '../adapter/common/mcp.js'
 
 const model = 'opencode-go/deepseek-v4.1-flash'
 const route = () => ({ providerId: 'custom', modelId: model, reasoningEffort: 'high' })
+
+test('managed agents get shell guidance even without optional skills', () => {
+  const instructions = buildAlcoveInstructions({})
+  assert.match(instructions, /git rev-parse --short pass one revision/)
+  assert.match(instructions, /grep and rg, exit 1/)
+  assert.match(instructions, /partial effects before repeating a write/)
+  assert(instructions.includes(process.platform))
+})
 
 async function fixture (t) {
   const work = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-model-'))
@@ -27,7 +36,9 @@ async function fixture (t) {
     seen.push({ body, headers: req.headers, url: req.url })
     res.writeHead(200, { 'Content-Type': 'text/event-stream' })
     const send = (delta, finish = null) => res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta, finish_reason: finish }] }) + '\r\n\r\n')
-    if (body.messages.some(m => m.content === 'tool request')) {
+    if (body.messages.at(-1)?.content === 'run probe') {
+      send({ tool_calls: [{ index: 0, id: 'probe', function: { name: 'exec_command', arguments: JSON.stringify({ cmd: 'grep absent /dev/null' }) } }] }, 'tool_calls')
+    } else if (body.messages.some(m => m.content === 'tool request')) {
       send({ tool_calls: [{ index: 0, id: 'a1', function: { name: 'lookup', arguments: '{"q":' } }] })
       send({ tool_calls: [{ index: 0, function: { arguments: '"ok"}' } }] }, 'tool_calls')
     } else {
@@ -136,6 +147,12 @@ test('managed Codex CLI sends to the selected model on start and resume without 
     for (const text of prompts) {
       await call('session/prompt', { sessionId, contentBlocks: [{ type: 'text', text }] })
       await call('session/wait', { sessionId })
+      if (text === 'run probe') {
+        const result = events.findLast(e => e.type === 'tool/result')?.data.message
+        assert.equal(result?.toolName, 'bash')
+        assert.equal(result.isError, true)
+        assert.equal(result.exitCode, 1)
+      }
       const end = events.findLast(e => e.type === 'turn/end')
       assert.equal(end?.data.reason.kind, 'completed', JSON.stringify(end) + error)
       assert.equal(events.findLast(e => e.type === 'assistant/message').data.message.content[0].text, '模型确认')
@@ -159,9 +176,11 @@ test('managed Codex CLI sends to the selected model on start and resume without 
     assert.equal(req.body.reasoning_effort, 'high')
     assert.match(req.headers['user-agent'], /^Alcove-Codex\//)
     assert(req.body.tools.length > 0)
+    assert.match(JSON.stringify(req.body.messages), /git rev-parse --short pass one revision/)
   }
   assert(JSON.stringify(seen[1].body.messages).includes('test one'))
   assert(JSON.stringify(seen[1].body.messages).includes('test two'))
+  assert.equal(await run(replacement, ['run probe'], thread), thread)
   assert(fs.existsSync(path.join(state, 'sessions')))
   assert(!fs.existsSync(path.join(work, '.codex', 'config.toml')))
 })
