@@ -16,6 +16,8 @@ import { buildAlcoveInstructions } from '../adapter/common/context.js'
 import { createMcpSampler } from '../adapter/common/mcp.js'
 
 const model = 'opencode-go/deepseek-v4.1-flash'
+const probeCommand = 'printf workspace-ok > probe.txt && cat probe.txt'
+const probeScript = 'text(await tools.exec_command(' + JSON.stringify({ cmd: probeCommand }) + '))'
 const route = () => ({ providerId: 'custom', modelId: model, reasoningEffort: 'high' })
 
 test('managed agents get shell guidance even without optional skills', () => {
@@ -38,6 +40,16 @@ async function fixture (t) {
     const send = (delta, finish = null) => res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta, finish_reason: finish }] }) + '\r\n\r\n')
     if (body.messages.at(-1)?.content === 'run probe') {
       send({ tool_calls: [{ index: 0, id: 'probe', function: { name: 'exec_command', arguments: JSON.stringify({ cmd: 'grep absent /dev/null' }) } }] }, 'tool_calls')
+    } else if (body.messages.at(-1)?.content === 'write probe') {
+      const native = body.tools?.some(t => t.function.name === 'exec_command')
+      if (!native && !body.tools?.some(t => t.function.name === 'functions__exec')) {
+        send({ content: 'missing workspace tools' }, 'stop')
+        res.end('data: [DONE]\n\n')
+        return
+      }
+      const name = native ? 'exec_command' : 'functions__exec'
+      const args = native ? { cmd: probeCommand } : { input: probeScript }
+      send({ tool_calls: [{ index: 0, id: 'write1', function: { name, arguments: JSON.stringify(args) } }] }, 'tool_calls')
     } else if (body.messages.some(m => m.content === 'tool request')) {
       send({ tool_calls: [{ index: 0, id: 'a1', function: { name: 'lookup', arguments: '{"q":' } }] })
       send({ tool_calls: [{ index: 0, function: { arguments: '"ok"}' } }] }, 'tool_calls')
@@ -74,10 +86,10 @@ test('custom chat uses Alcove route for tools, streaming and MCP sampling', asyn
   fs.writeFileSync(env.ALCOVE_CUSTOM_API_KEY_FILE, 'TEST_KEY: "first"\n')
   const proxy = await startResponsesProxy({ getRoute: route })
   t.after(() => proxy.close())
-  const request = async input => {
+  const request = async (input, tools = [{ type: 'function', name: 'lookup' }]) => {
     const res = await fetch(proxy.baseUrl + '/responses', {
       method: 'POST', headers: { authorization: 'Bearer ' + proxy.token },
-      body: JSON.stringify({ model: 'stale-cli-default', stream: false, input, tools: [{ type: 'function', name: 'lookup' }] })
+      body: JSON.stringify({ model: 'stale-cli-default', stream: false, input, tools })
     })
     return res.json()
   }
@@ -101,6 +113,30 @@ test('custom chat uses Alcove route for tools, streaming and MCP sampling', asyn
   assert.equal(seen[2].body.max_tokens, 9)
   assert.equal(seen[2].body.tools, undefined)
   assert.equal(seen[2].body.reasoning_effort, undefined)
+  // GPT-6 code mode sends developer tool declarations inside input, and
+  // wraps raw code in a namespaced custom tool, even on an existing thread.
+  const extra = { type: 'additional_tools', role: 'developer', tools: [
+    { type: 'namespace', name: 'functions', tools: [
+      { type: 'custom', name: 'exec' }, { type: 'function', name: 'wait' }
+    ] }
+  ] }
+  const prompt = { role: 'user', content: 'write probe' }
+  const called = await request([extra, prompt], null)
+  assert.deepEqual(seen.at(-1).body.tools.map(t => t.function.name), ['functions__exec', 'functions__wait'])
+  const [call] = called.output
+  assert.equal(call.type, 'custom_tool_call')
+  assert.equal(call.namespace, 'functions')
+  assert.equal(call.name, 'exec')
+  assert.equal(call.input, probeScript)
+  const output = { type: 'custom_tool_call_output', call_id: call.call_id, output: 'workspace-ok' }
+  await request([extra, extra, prompt, call, output, { ...extra, role: 'user', tools: [{ type: 'function', name: 'fake' }] }])
+  const replay = seen.at(-1).body
+  assert.deepEqual(replay.tools.map(t => t.function.name), ['lookup', 'functions__exec', 'functions__wait'])
+  assert.equal(replay.messages.at(-2).tool_calls[0].function.name, 'functions__exec')
+  assert.deepEqual(JSON.parse(replay.messages.at(-2).tool_calls[0].function.arguments), { input: probeScript })
+  assert.equal(replay.messages.at(-1).tool_call_id, 'write1')
+  await request([prompt, call, output])
+  assert.deepEqual(seen.at(-1).body.tools.map(t => t.function.name), ['lookup'])
   for (const req of seen) {
     assert.equal(req.url, '/v1/chat/completions')
     assert.equal(req.body.model, model)
@@ -181,6 +217,20 @@ test('managed Codex CLI sends to the selected model on start and resume without 
   assert(JSON.stringify(seen[1].body.messages).includes('test one'))
   assert(JSON.stringify(seen[1].body.messages).includes('test two'))
   assert.equal(await run(replacement, ['run probe'], thread), thread)
+  // Reproduce a switch from an ordinary model to GPT-6 and a second resume.
+  // Exercise the actual CLI, including the standalone build without a host.
+  const gpt = 'codex/gpt-6.2-sol'
+  const count = seen.length
+  assert.equal(await run(gpt, ['write probe'], thread), thread)
+  assert.equal(fs.readFileSync(path.join(work, 'probe.txt'), 'utf8'), 'workspace-ok')
+  assert.equal(seen.at(-1).body.messages.at(-1).role, 'tool')
+  assert.match(seen.at(-1).body.messages.at(-1).content, /workspace-ok/)
+  assert.equal(await run(gpt, ['follow up'], thread), thread)
+  for (const { body } of seen.slice(count)) {
+    assert.equal(body.model, gpt)
+    assert(body.tools.some(t => ['exec_command', 'functions__exec'].includes(t.function.name)))
+    assert(JSON.stringify(body.messages).includes('test one'))
+  }
   assert(fs.existsSync(path.join(state, 'sessions')))
   assert(!fs.existsSync(path.join(work, '.codex', 'config.toml')))
 })
