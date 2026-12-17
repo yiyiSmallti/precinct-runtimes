@@ -81,7 +81,7 @@ async function * streamChat (model, context, { signal, reasoning, maxTokens }) {
   const headers = new Headers(customHeaders())
   headers.set('content-type', 'application/json')
   headers.set('authorization', 'Bearer ' + key)
-  headers.set('user-agent', 'Alcove-Codex/0.2.3')
+  headers.set('user-agent', 'Alcove-Codex/0.2.4')
   const body = { model: model.id, messages: chatMessages(context), stream: true, stream_options: { include_usage: true } }
   if (context.tools?.length) body.tools = context.tools.map(tool => ({ type: 'function', function: tool }))
   if (maxTokens) body.max_tokens = maxTokens

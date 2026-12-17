@@ -99,6 +99,16 @@ function tomlStr (s) {
   return JSON.stringify(String(s))
 }
 
+// The standalone CLI archive lacks the helper used by GPT-6's functions.exec.
+// Select the CLI's ordinary shell tools in that case. Only the local proxy
+// understands this alias. The upstream route and MCP sampler keep defaultModel.
+function cliModel () {
+  if (NATIVE || usesDirectResponses() || !/(?:^|\/)gpt-6(?:[.-]|$)/i.test(defaultModel)) return defaultModel
+  const host = process.platform === 'win32' ? 'codex-code-mode-host.exe' : 'codex-code-mode-host'
+  if (existsSync(path.join(path.dirname(codexBin), host))) return defaultModel
+  return 'alcove-bridge-' + defaultModel.replaceAll('/', '-')
+}
+
 async function prepareCodexConfig () {
   const direct = usesDirectResponses()
   let providerName = 'alcove_bridge'
@@ -130,7 +140,7 @@ async function prepareCodexConfig () {
   }
 
   const lines = [
-    `model = ${tomlStr(defaultModel)}`,
+    `model = ${tomlStr(cliModel())}`,
     `model_provider = ${tomlStr(providerName)}`,
     'check_for_update_on_startup = false',
     '',
@@ -168,7 +178,7 @@ async function prepareCodexConfig () {
   // own route even if another launcher refreshes config.toml concurrently.
   const prefix = 'model_providers.' + providerName
   const overrides = [
-    'model=' + tomlStr(defaultModel), 'model_provider=' + tomlStr(providerName),
+    'model=' + tomlStr(cliModel()), 'model_provider=' + tomlStr(providerName),
     prefix + '.base_url=' + tomlStr(baseUrl), prefix + '.env_key=' + tomlStr(envKey),
     prefix + '.name="Alcove"', prefix + '.wire_api="responses"'
   ]
@@ -731,7 +741,7 @@ async function ensureSessionThread (s, { strict = false } = {}) {
       const res = await callCodex('thread/resume', {
         threadId: s.threadId,
         cwd: s.cwd,
-        ...(NATIVE ? {} : { model: defaultModel, modelProvider: providerName }),
+        ...(NATIVE ? {} : { model: cliModel(), modelProvider: providerName }),
         sandbox: threadSandbox(),
         approvalPolicy: threadApprovals(),
         approvalsReviewer: 'user',
@@ -751,7 +761,7 @@ async function ensureSessionThread (s, { strict = false } = {}) {
   }
   const res = await callCodex('thread/start', {
     cwd: s.cwd,
-    ...(NATIVE ? {} : { model: defaultModel, modelProvider: providerName }),
+    ...(NATIVE ? {} : { model: cliModel(), modelProvider: providerName }),
     sandbox: threadSandbox(),
     approvalPolicy: threadApprovals(),
     approvalsReviewer: 'user',
@@ -808,7 +818,7 @@ async function drainQueue (s) {
       const startRes = await callCodex('turn/start', {
         threadId,
         cwd: s.cwd,
-        ...(NATIVE ? {} : { model: defaultModel }),
+        ...(NATIVE ? {} : { model: cliModel() }),
         ...(defaultEffort ? { effort: defaultEffort } : {}),
         input: [{ type: 'text', text: withSkillInvocations(item.text, s.cwd), text_elements: [] }]
       })

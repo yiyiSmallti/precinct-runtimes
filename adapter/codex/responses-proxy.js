@@ -34,9 +34,10 @@ function convertResponsesInput (payload, providerId, modelId) {
   const messages = []
   const callNames = new Map()
   const customToolNames = new Set()
-  for (const t of payload.tools || []) {
-    if (t?.type === 'custom' && t.name) customToolNames.add(t.name)
-  }
+  // A resumed thread can switch from top-level tools to declarations in
+  // the input. Resolve each request independently, never from past calls.
+  const definitions = Array.isArray(payload.tools) ? [...payload.tools] : []
+  const toolName = item => item.namespace ? item.namespace + '__' + item.name : item.name
 
   let pendingAssistant = null
   const flushAssistant = () => {
@@ -68,6 +69,10 @@ function convertResponsesInput (payload, providerId, modelId) {
   const input = typeof payload.input === 'string' ? [{ role: 'user', content: payload.input }] : payload.input
   for (const item of input || []) {
     if (!item || typeof item !== 'object') continue
+    if (item.type === 'additional_tools' && item.role === 'developer' && Array.isArray(item.tools)) {
+      definitions.push(...item.tools)
+      continue
+    }
     if (item.type === 'message' || (!item.type && item.role)) {
       const role = item.role
       const text = extractContentText(item.content)
@@ -111,7 +116,7 @@ function convertResponsesInput (payload, providerId, modelId) {
     if (item.type === 'function_call') {
       const a = ensureAssistant()
       const callId = item.call_id || item.id || `call_${randomUUID()}`
-      const name = item.namespace ? item.namespace + '__' + item.name : item.name || 'tool'
+      const name = toolName(item) || 'tool'
       callNames.set(callId, name)
       let args = {}
       if (typeof item.arguments === 'string') {
@@ -126,9 +131,8 @@ function convertResponsesInput (payload, providerId, modelId) {
     if (item.type === 'custom_tool_call') {
       const a = ensureAssistant()
       const callId = item.call_id || item.id || `call_${randomUUID()}`
-      const name = item.name || 'custom_tool'
+      const name = toolName(item) || 'custom_tool'
       callNames.set(callId, name)
-      customToolNames.add(name)
       a.content.push({ type: 'toolCall', id: callId, name, arguments: { input: String(item.input ?? '') } })
       continue
     }
@@ -149,20 +153,17 @@ function convertResponsesInput (payload, providerId, modelId) {
   }
   flushAssistant()
 
-  const tools = []
-  const namespaceMap = new Map() // encodedName -> { namespace, name }
-  for (const t of payload.tools || []) {
-    if (!t || typeof t !== 'object') continue
-    if (t.type === 'function' && t.name) {
-      tools.push({
-        name: t.name,
-        description: t.description || t.name,
-        parameters: t.parameters || { type: 'object', properties: {} }
-      })
-    } else if (t.type === 'custom' && t.name) {
-      customToolNames.add(t.name)
-      tools.push({
-        name: t.name,
+  const byName = new Map()
+  const namespaceMap = new Map()
+  function register (t, namespace) {
+    if (!t?.name || !['function', 'custom'].includes(t.type)) return
+    const name = toolName({ namespace, name: t.name })
+    if (byName.has(name)) return
+    if (namespace) namespaceMap.set(name, { namespace, name: t.name })
+    if (t.type === 'custom') {
+      customToolNames.add(name)
+      byName.set(name, {
+        name,
         description: `${t.description || t.name}\nPass the complete raw tool payload string in the \`input\` property.`,
         parameters: {
           type: 'object',
@@ -171,25 +172,26 @@ function convertResponsesInput (payload, providerId, modelId) {
           additionalProperties: false
         }
       })
-    } else if (t.type === 'namespace' && t.name && Array.isArray(t.tools)) {
-      for (const sub of t.tools) {
-        if (sub?.type === 'function' && sub.name) {
-          const flat = `${t.name}__${sub.name}`
-          namespaceMap.set(flat, { namespace: t.name, name: sub.name })
-          tools.push({
-            name: flat,
-            description: sub.description || sub.name,
-            parameters: sub.parameters || { type: 'object', properties: {} }
-          })
-        }
-      }
+    } else {
+      byName.set(name, {
+        name,
+        description: t.description || t.name,
+        parameters: t.parameters || { type: 'object', properties: {} }
+      })
+    }
+  }
+  for (const t of definitions) {
+    if (t?.type === 'namespace' && t.name && Array.isArray(t.tools)) {
+      for (const sub of t.tools) register(sub, t.name)
+    } else {
+      register(t)
     }
   }
 
   return {
     systemPrompt: systemParts.join('\n\n'),
     messages,
-    tools,
+    tools: [...byName.values()],
     customToolNames,
     namespaceMap
   }
@@ -395,13 +397,14 @@ export async function startResponsesProxy ({ getRoute }) {
           const outIdx = nextOutputIndex++
           const callId = b.id || `call_${randomUUID().replace(/-/g, '').slice(0, 16)}`
           const itemId = `fc_${randomUUID().replace(/-/g, '').slice(0, 16)}`
+          const identity = namespaceMap.get(b.name) || { name: b.name }
           if (customToolNames.has(b.name)) {
             const rawInput = typeof repaired.input === 'string' ? repaired.input : JSON.stringify(repaired)
             const cItem = {
               id: itemId,
               type: 'custom_tool_call',
               call_id: callId,
-              name: b.name,
+              ...identity,
               input: rawInput,
               status: 'completed'
             }
@@ -409,14 +412,12 @@ export async function startResponsesProxy ({ getRoute }) {
             sendSse('response.output_item.done', { type: 'response.output_item.done', output_index: outIdx, item: cItem })
             outputItems.push(cItem)
           } else {
-            const ns = namespaceMap.get(b.name)
             const argStr = JSON.stringify(repaired)
             const fcItem = {
               id: itemId,
               type: 'function_call',
               call_id: callId,
-              name: ns ? ns.name : b.name,
-              ...(ns ? { namespace: ns.namespace } : {}),
+              ...identity,
               arguments: argStr,
               status: 'completed'
             }

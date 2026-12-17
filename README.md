@@ -9,6 +9,10 @@ Precinct 系列组件之一，总览与跨项目协议见 [precinct-charter](htt
 - **Go 原生边车**：声明 `runtime_provider` 与 `settings_page` 能力，在 `<数据目录>/managed-runtime/{pi,codex}` 下按平台版本锁（`releases.json`）下载并经 SHA-256 校验后原子切换 `current.json`，或校验复用本机已安装的 `pi` / `codex` 可执行文件，就绪后经 `alcove-plugin/1` 注册对应运行时。
 - **Node 协议适配层**：由 Alcove 随包的 Node 直接运行，一端讲 Alcove 运行时 JSON-RPC 子集与宿主回连协议 `alcove-bridge/1`，另一端驱动 `pi --mode rpc` 或 `codex app-server --listen stdio://`；状态隔离在 `<数据目录>/runtimes/{pi,codex}`，仅使用 Alcove 系统钥匙串 API Key 凭据，统一接入 `workspace-write + ask` 越界审批、提问表单、`SOUL.md`（`Index` 人格）、个人上下文、`oriel/2` 浏览器工具与 `precinct-cli` 技能；Codex 托管模式使用 Alcove 选择的服务和模型。OpenAI 与自定义 Responses 路由由 Codex CLI 直连。自定义 Chat Completions 路由由 Codex 插件在本机将 Responses 转为 Chat Completions，直接请求所选服务，MCP 采样使用同一路由。其他需要转换的协议仍通过 `@earendil-works/pi-ai` 适配。
 
+## Codex 工作区工具
+
+通过本机协议桥接时，插件逐次合并请求里的 `tools` 和开发者提供的 `additional_tools`，保留自定义工具的命名空间。使用 GPT-6 且 Codex 可执行文件旁缺少 `codex-code-mode-host` 时，插件给本地 CLI 使用 `alcove-bridge-` 前缀的模型别名，让它直接提供终端工具。上游请求和 MCP 采样仍使用 Alcove 中选定的模型。原生模式和直连 Responses 的路径保持不变。
+
 ## dsh 运行时
 
 在个人工作区的 dsh 设置页可选择下载锁定版本，或填写本机 dsh 命令路径。本机命令须满足 `>=0.2.1-rc.5 <0.2.2`，包括 `0.2.1-rc.5` 和 `0.2.1`。首次离线使用需要预先安装兼容的本机命令。托管下载的归档发布在本仓库的 `dsh-v*` Release（当前 [`dsh-v0.2.1-rc.5`](https://github.com/yiyiSmallti/precinct-runtimes/releases/tag/dsh-v0.2.1-rc.5)，含 darwin-arm64、darwin-amd64、windows-amd64），`releases.json` 以 `tree: true` 和相对 `entry` 锁定各平台归档的 SHA-256。
