@@ -30,6 +30,7 @@ const READ_ONLY = process.env.ALCOVE_READ_ONLY === '1'
 // asked about: the read-only sandbox escalates each one), workspace (the
 // default) or full (no sandbox, nothing asked).
 const PERMISSION = READ_ONLY ? 'read-only' : (process.env.ALCOVE_PERMISSION || 'workspace')
+const HOST_WORKSPACE_SANDBOX = process.env.ALCOVE_BOT_MEMORY_SANDBOX === '1' && PERMISSION === 'workspace'
 const codexBin = process.env.PRECINCT_RUNTIME_BIN
 const stateRoot = process.env.PRECINCT_RUNTIME_STATE || path.join(os.tmpdir(), 'alcove-codex-state')
 
@@ -186,6 +187,7 @@ async function prepareCodexConfig () {
 }
 
 function threadSandbox () {
+  if (HOST_WORKSPACE_SANDBOX) return 'danger-full-access'
   switch (PERMISSION) {
     case 'read-only': case 'ask': return 'read-only'
     case 'full': return 'danger-full-access'
@@ -195,7 +197,7 @@ function threadSandbox () {
 
 function threadApprovals () {
   // ask: every command but known-safe reads is asked about (untrusted); on-request leaves it to the model.
-  return PERMISSION === 'full' ? 'never' : PERMISSION === 'ask' ? 'untrusted' : 'on-request'
+  return PERMISSION === 'full' || HOST_WORKSPACE_SANDBOX ? 'never' : PERMISSION === 'ask' ? 'untrusted' : 'on-request'
 }
 
 async function buildDynamicTools (s) {
