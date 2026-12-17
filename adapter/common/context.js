@@ -11,6 +11,15 @@ export const BASELINE_PERSONAL = [
 
 export const SCOPE_TEXT = 'Keep to what the request asks for. Do not take an irreversible step the request does not ask for: rewriting or pruning version history (git filter-branch or filter-repo, rebase, reset --hard, reflog expire, gc --prune, deleting branches or tags), force-pushing, deleting files or data you did not create, or changing system or global settings. Where the request can be met by changing the current files, do only that and leave history and everything else as it was. If you believe such a step is needed, say so in your final answer instead of taking it.'
 
+// Shared by the managed adapters. Native sessions keep their own instructions.
+const COMMAND_GUIDANCE = [
+  'When running commands on ' + process.platform + ', check the working directory, available tools and actual filenames before using guessed paths or flags. Quote paths with spaces and avoid shell globs that may match nothing.',
+  'Use a separate call or an explicit working directory per repository. For git rev-parse --short pass one revision per invocation. For two full IDs use separate reads or, for example, git rev-parse HEAD origin/main after verifying both refs exist.',
+  process.platform === 'darwin' ? 'On macOS use BSD-compatible options. Prefer targeted source searches over recursive searches of generated files or binaries.' : '',
+  'For grep and rg, exit 1 with no diagnostics means no matches. Keep optional probes separate from builds, tests and writes. Preserve real failures and pipeline exit codes. Never mask errors with blanket success fallbacks.',
+  'After a failure inspect the diagnostic, correct the cause and verify the affected step. Check for partial effects before repeating a write.'
+].filter(Boolean).join(' ')
+
 const PROFILE_INTRO = 'About the user (their personal context in Alcove, learned from their work and editable by them). Treat it as their standing preferences; what they ask in this conversation comes first.'
 
 export const ASK_USER_QUESTION_SCHEMA = {
@@ -230,7 +239,7 @@ export function buildAlcoveInstructions ({ soul, personalProfile, cliSkills, per
   const parts = []
   if (soul) parts.push(soul)
   parts.push(BASELINE_PERSONAL)
-  parts.push(SCOPE_TEXT)
+  parts.push(SCOPE_TEXT, COMMAND_GUIDANCE)
   if (personalProfile) parts.push(personalProfile)
   if (hasOriel) {
     parts.push('Workspace browser tools (`browser_open`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_press`, `browser_scroll`, `browser_back`, `browser_screenshot`) control Alcove\'s workspace browser pane.')

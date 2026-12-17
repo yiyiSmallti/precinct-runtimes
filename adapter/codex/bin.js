@@ -602,7 +602,7 @@ function handleServerNotification (method, params) {
         const isErr = item.status === 'failed' || item.status === 'declined' || (typeof item.exitCode === 'number' && item.exitCode !== 0)
         const out = item.aggregatedOutput || (item.status === 'declined' ? 'Command declined by user.' : '(no output)')
         emitDurable(s, 'tool/result', {
-          message: { role: 'tool', toolCallId: item.id, toolName: 'bash', isError: isErr, content: [{ type: 'text', text: out }] }
+          message: { role: 'tool', toolCallId: item.id, toolName: 'bash', isError: isErr, exitCode: item.exitCode, content: [{ type: 'text', text: out }] }
         })
       } else if (item.type === 'fileChange') {
         const isErr = item.status === 'failed' || item.status === 'declined'
