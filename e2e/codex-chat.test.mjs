@@ -40,6 +40,9 @@ async function fixture (t) {
     const send = (delta, finish = null) => res.write('data: ' + JSON.stringify({ choices: [{ index: 0, delta, finish_reason: finish }] }) + '\r\n\r\n')
     if (body.messages.at(-1)?.content === 'run probe') {
       send({ tool_calls: [{ index: 0, id: 'probe', function: { name: 'exec_command', arguments: JSON.stringify({ cmd: 'grep absent /dev/null' }) } }] }, 'tool_calls')
+    } else if (body.messages.at(-1)?.content === 'memory probe') {
+      const cmd = 'cat other-bot/note.txt; touch other-bot/changed.txt; printf workspace-ok > workspace-check.txt; cat workspace-check.txt'
+      send({ tool_calls: [{ index: 0, id: 'probe', function: { name: 'exec_command', arguments: JSON.stringify({ cmd }) } }] }, 'tool_calls')
     } else if (body.messages.at(-1)?.content === 'write probe') {
       const native = body.tools?.some(t => t.function.name === 'exec_command')
       if (!native && !body.tools?.some(t => t.function.name === 'functions__exec')) {
@@ -150,9 +153,11 @@ test('managed Codex CLI sends to the selected model on start and resume without 
   const adapter = fileURLToPath(new URL('../adapter/codex/bin.js', import.meta.url))
   const command = process.env.CODEX_TEST_PACKAGE || process.execPath
   const args = process.env.CODEX_TEST_PACKAGE ? ['adapter'] : [adapter]
-  async function run (selected, prompts, expectedThread) {
-    const child = spawn(command, args, {
-      cwd: work, env: { ...env, ALCOVE_CUSTOM_MODEL: selected, HOME: work, PATH: '/usr/bin:/bin', ALCOVE_NODE: process.execPath, PRECINCT_RUNTIME_STATE: state,
+  async function run (selected, prompts, expectedThread, sandboxMode) {
+    const memory = fs.realpathSync(path.join(work, 'other-bot'), { encoding: 'utf8' })
+    const sandbox = sandboxMode && `(version 1) (allow default) (deny file-write* (subpath ${JSON.stringify(memory)}))${sandboxMode === 'isolated' ? ` (deny file-read* (subpath ${JSON.stringify(memory)}))` : ''}`
+    const child = spawn(sandbox ? '/usr/bin/sandbox-exec' : command, sandbox ? ['-p', sandbox, '--', command, ...args] : args, {
+      cwd: work, env: { ...env, ...(sandbox ? { ALCOVE_BOT_MEMORY_SANDBOX: '1' } : {}), ALCOVE_CUSTOM_MODEL: selected, HOME: work, PATH: '/usr/bin:/bin', ALCOVE_NODE: process.execPath, PRECINCT_RUNTIME_STATE: state,
         PRECINCT_RUNTIME_BIN: process.env.MCP_TEST_CODEX, ALCOVE_RUNTIME_MODULES: path.join(work, 'empty') }
     })
     t.after(() => { child.stdin.end() })
@@ -189,6 +194,13 @@ test('managed Codex CLI sends to the selected model on start and resume without 
         assert.equal(result.isError, true)
         assert.equal(result.exitCode, 1)
       }
+      if (text === 'memory probe') {
+        const toolMessage = seen.at(-1).body.messages.at(-1)
+        assert.equal(toolMessage.role, 'tool')
+        assert.match(toolMessage.content, /workspace-ok/)
+        assert.equal(toolMessage.content.includes('other bot note'), sandboxMode === 'shared')
+        assert(!fs.existsSync(path.join(work, 'other-bot', 'changed.txt')))
+      }
       const end = events.findLast(e => e.type === 'turn/end')
       assert.equal(end?.data.reason.kind, 'completed', JSON.stringify(end) + error)
       assert.equal(events.findLast(e => e.type === 'assistant/message').data.message.content[0].text, '模型确认')
@@ -198,6 +210,8 @@ test('managed Codex CLI sends to the selected model on start and resume without 
     await once(child, 'exit')
     return JSON.parse(fs.readFileSync(path.join(state, 'session-map.json'), 'utf8'))[sessionId]
   }
+  fs.mkdirSync(path.join(work, 'other-bot'))
+  fs.writeFileSync(path.join(work, 'other-bot', 'note.txt'), 'other bot note\n')
   const thread = await run(model, ['test one', 'test two'])
   assert(thread)
   const replacement = 'gateway/selected-next'
@@ -233,4 +247,8 @@ test('managed Codex CLI sends to the selected model on start and resume without 
   }
   assert(fs.existsSync(path.join(state, 'sessions')))
   assert(!fs.existsSync(path.join(work, '.codex', 'config.toml')))
+  if (process.platform === 'darwin') {
+    assert.equal(await run(model, ['memory probe'], thread, 'isolated'), thread)
+    assert.equal(await run(model, ['memory probe'], thread, 'shared'), thread)
+  }
 })
